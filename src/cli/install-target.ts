@@ -93,33 +93,32 @@ export class InstallCancelledError extends Error {
 }
 
 export const SUPPORTED_CODEX_MODELS = [
-  'gpt-5.6-sol',
-  'gpt-5.6-terra',
-  'gpt-5.6-luna',
+  'gpt-6-sol',
+  'gpt-6-luna',
 ] as const;
 
-export const DEFAULT_CODEX_MODEL = 'gpt-5.6-sol' as const;
+export const DEFAULT_CODEX_MODEL = 'gpt-6-luna' as const;
 
 export const ROLE_MODEL_ROUTES = {
-  planner: route('advisor', 'gpt-5.6-sol', 'xhigh', 'opus'),
-  architect: route('advisor', 'gpt-5.6-sol', 'xhigh', 'opus'),
-  reviewer: route('advisor', 'gpt-5.6-sol', 'xhigh', 'opus'),
-  'security-auditor': route('advisor', 'gpt-5.6-sol', 'xhigh', 'opus'),
-  implementer: route('implementation', DEFAULT_CODEX_MODEL, 'medium', 'sonnet'),
-  'tdd-guide': route('implementation', DEFAULT_CODEX_MODEL, 'medium', 'sonnet'),
+  planner: route('advisor', 'gpt-6-sol', 'xhigh', 'claude-opus-5-5'),
+  architect: route('advisor', 'gpt-6-sol', 'xhigh', 'claude-opus-5-5'),
+  reviewer: route('advisor', 'gpt-6-sol', 'xhigh', 'claude-opus-5-5'),
+  'security-auditor': route('advisor', 'gpt-6-sol', 'xhigh', 'claude-opus-5-5'),
+  implementer: route('implementation', DEFAULT_CODEX_MODEL, 'medium', 'claude-sonnet-5-5'),
+  'tdd-guide': route('implementation', DEFAULT_CODEX_MODEL, 'medium', 'claude-sonnet-5-5'),
 } as const;
 
 function route(
   taskClass: 'advisor' | 'implementation' | 'local',
   model: typeof SUPPORTED_CODEX_MODELS[number],
   reasoningEffort: 'xhigh' | 'medium',
-  claudeModel: 'opus' | 'sonnet',
+  claudeModel: 'claude-opus-5-5' | 'claude-sonnet-5-5',
 ) {
   return {
     taskClass,
     codex: { model, reasoningEffort },
-    claudeCode: { model: claudeModel },
-    omp: { model, thinkingLevel: reasoningEffort },
+    claudeCode: { model: claudeModel, effort: taskClass === 'advisor' ? 'high' : 'medium' },
+    omp: { model: `openai-codex/${model}`, thinkingLevel: reasoningEffort },
   } as const;
 }
 
@@ -136,6 +135,16 @@ export const SKILL_AGENT_ROUTES: Readonly<Record<string, AgentRole>> = {
   'sdd-security-check': 'security-auditor',
 };
 
+/** Skills the model may invoke automatically; every other skill is manual-only. */
+export const MODEL_INVOCABLE_SKILLS: ReadonlySet<string> = new Set(['output-clarity-ladder']);
+
+/**
+ * Code-review JEV sidecars hold per-diff hashes, so they are local. Spec-phase sidecars
+ * (jev-requirements/design/testcases/red) hold only hashes and answers for committed spec
+ * text and stay tracked.
+ */
+const JEV_REVIEW_IGNORES = ['.spec/reviews/', '.spec/specs/*/review/jev-review-*'] as const;
+
 const TARGET_POLICIES: Readonly<Record<InstallTarget, TargetPolicy>> = {
   'claude-code': {
     target: 'claude-code',
@@ -150,7 +159,7 @@ const TARGET_POLICIES: Readonly<Record<InstallTarget, TargetPolicy>> = {
       runtimeConfig: '.mcp.json',
       runtimePermissionConfig: '.claude/settings.json',
     },
-    ignoreEntries: ['.claude/', '.sdd-mcp/'],
+    ignoreEntries: ['.claude/', '.sdd-mcp/', ...JEV_REVIEW_IGNORES],
   },
   codex: {
     target: 'codex',
@@ -164,7 +173,7 @@ const TARGET_POLICIES: Readonly<Record<InstallTarget, TargetPolicy>> = {
       rootGuidance: 'AGENTS.md',
       runtimeConfig: '.codex/config.toml',
     },
-    ignoreEntries: ['.agents/', '.codex/', '.sdd-mcp/'],
+    ignoreEntries: ['.agents/', '.codex/', '.sdd-mcp/', ...JEV_REVIEW_IGNORES],
   },
   omp: {
     target: 'omp',
@@ -178,7 +187,7 @@ const TARGET_POLICIES: Readonly<Record<InstallTarget, TargetPolicy>> = {
       rootGuidance: '.omp/AGENTS.md',
       runtimeConfig: '.omp/mcp.json',
     },
-    ignoreEntries: ['.omp/', '.sdd-mcp/'],
+    ignoreEntries: ['.omp/', '.sdd-mcp/', ...JEV_REVIEW_IGNORES],
   },
 };
 

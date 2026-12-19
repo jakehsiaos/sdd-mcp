@@ -1,3 +1,8 @@
+import { execFileSync } from 'child_process';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import { updateGeneratedIgnores } from '../../../cli/utils/gitignore-manager';
 import {
   CliUsageError,
   DEFAULT_CODEX_MODEL,
@@ -32,47 +37,21 @@ describe('install target policy', () => {
     });
   });
 
-  it('uses sol medium as the default and sol xhigh for high-level roles', () => {
-    expect(DEFAULT_CODEX_MODEL).toBe('gpt-5.6-sol');
-    expect(ROLE_MODEL_ROUTES.planner.codex).toEqual({
-      model: 'gpt-5.6-sol',
-      reasoningEffort: 'xhigh',
-    });
-    expect(ROLE_MODEL_ROUTES.architect.codex).toEqual({
-      model: 'gpt-5.6-sol',
-      reasoningEffort: 'xhigh',
-    });
-    expect(ROLE_MODEL_ROUTES.reviewer.codex).toEqual({
-      model: 'gpt-5.6-sol',
-      reasoningEffort: 'xhigh',
-    });
-    expect(ROLE_MODEL_ROUTES['security-auditor'].codex).toEqual({
-      model: 'gpt-5.6-sol',
-      reasoningEffort: 'xhigh',
-    });
-    expect(ROLE_MODEL_ROUTES.implementer.codex).toEqual({
-      model: 'gpt-5.6-sol',
-      reasoningEffort: 'medium',
-    });
-    expect(ROLE_MODEL_ROUTES['tdd-guide'].codex).toEqual({
-      model: 'gpt-5.6-sol',
-      reasoningEffort: 'medium',
-    });
-    expect(ROLE_MODEL_ROUTES.reviewer.claudeCode.model).toBe('opus');
-    expect(ROLE_MODEL_ROUTES['tdd-guide'].claudeCode.model).toBe('sonnet');
-    expect(ROLE_MODEL_ROUTES.planner.omp).toEqual({
-      model: 'gpt-5.6-sol',
-      thinkingLevel: 'xhigh',
-    });
-    expect(ROLE_MODEL_ROUTES.implementer.omp.thinkingLevel).toBe('medium');
-    expect(ROLE_MODEL_ROUTES.planner.taskClass).toBe('advisor');
-    expect(ROLE_MODEL_ROUTES.implementer.taskClass).toBe('implementation');
-    expect(SUPPORTED_CODEX_MODELS).toEqual([
-      'gpt-5.6-sol',
-      'gpt-5.6-terra',
-      'gpt-5.6-luna',
-    ]);
-    expect(JSON.stringify(ROLE_MODEL_ROUTES)).not.toContain('gpt-5.6-terra');
+  it('routes high-level work to Opus 5.5 and Sol 6, implementation to Sonnet 5.5 and Luna 6', () => {
+    expect(DEFAULT_CODEX_MODEL).toBe('gpt-6-luna');
+    for (const role of ['planner', 'architect', 'reviewer', 'security-auditor'] as const) {
+      expect(ROLE_MODEL_ROUTES[role].codex).toEqual({ model: 'gpt-6-sol', reasoningEffort: 'xhigh' });
+      expect(ROLE_MODEL_ROUTES[role].claudeCode).toEqual({ model: 'claude-opus-5-5', effort: 'high' });
+      expect(ROLE_MODEL_ROUTES[role].omp).toEqual({ model: 'openai-codex/gpt-6-sol', thinkingLevel: 'xhigh' });
+      expect(ROLE_MODEL_ROUTES[role].taskClass).toBe('advisor');
+    }
+    for (const role of ['implementer', 'tdd-guide'] as const) {
+      expect(ROLE_MODEL_ROUTES[role].codex).toEqual({ model: 'gpt-6-luna', reasoningEffort: 'medium' });
+      expect(ROLE_MODEL_ROUTES[role].claudeCode).toEqual({ model: 'claude-sonnet-5-5', effort: 'medium' });
+      expect(ROLE_MODEL_ROUTES[role].omp).toEqual({ model: 'openai-codex/gpt-6-luna', thinkingLevel: 'medium' });
+      expect(ROLE_MODEL_ROUTES[role].taskClass).toBe('implementation');
+    }
+    expect(SUPPORTED_CODEX_MODELS).toEqual(['gpt-6-sol', 'gpt-6-luna']);
   });
 
   it('defines phase skill delegation routes', () => {
@@ -160,5 +139,59 @@ describe('resolveInstallTarget', () => {
       .resolves.toEqual({ target: 'codex', source: 'interactive' });
     await expect(resolveInstallTarget({ legacyCodex: false, profile: 'full' }, io))
       .rejects.toBeInstanceOf(InstallCancelledError);
+  });
+});
+
+describe('JEV code-review sidecar ignore policy', () => {
+  const targets = ['claude-code', 'codex', 'omp'] as const;
+  const reviewEntries = ['.spec/reviews/', '.spec/specs/*/review/jev-review-*'];
+
+  it.each(targets)('ignores code-review sidecars for %s', (target) => {
+    expect(getTargetPolicy(target).ignoreEntries).toEqual(expect.arrayContaining(reviewEntries));
+  });
+
+  it.each(targets)('adds the entries once and nothing on a second install for %s', async (target) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'jev-ignore-'));
+    try {
+      const entries = getTargetPolicy(target).ignoreEntries;
+      const first = await updateGeneratedIgnores(root, entries);
+      expect(first.added).toEqual(expect.arrayContaining(reviewEntries));
+      const second = await updateGeneratedIgnores(root, entries);
+      expect(second).toEqual({ status: 'unchanged', added: [] });
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('ignores code-review sidecars but not spec-phase sidecars', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'jev-ignore-'));
+    try {
+      execFileSync('git', ['init', '-q'], { cwd: root });
+      await updateGeneratedIgnores(root, getTargetPolicy('claude-code').ignoreEntries);
+      const ignored = (file: string): boolean => {
+        try {
+          execFileSync('git', ['check-ignore', '-q', file], { cwd: root });
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      expect(ignored('.spec/specs/demo/review/jev-review-security-abc123.json')).toBe(true);
+      expect(ignored('.spec/specs/demo/review/jev-review-principles-abc123.json')).toBe(true);
+      expect(ignored('.spec/reviews/jev-review-security-abc123.json')).toBe(true);
+      expect(ignored('.spec/specs/demo/review/jev-review-security-range-abc123.json')).toBe(true);
+      expect(ignored('.spec/specs/demo/review/jev-review-principles-range-abc123.json')).toBe(true);
+      expect(ignored('.spec/reviews/jev-review-security-range-abc123.json')).toBe(true);
+      for (const kept of ['jev-requirements-r1.json', 'jev-design-r1.json', 'jev-testcases-r1.json', 'jev-red-2.1-abc123.json']) {
+        expect(ignored(`.spec/specs/demo/review/${kept}`)).toBe(false);
+      }
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps the same entries in the repository .gitignore', () => {
+    const gitignore = fs.readFileSync(path.resolve(process.cwd(), '.gitignore'), 'utf8').split(/\r?\n/);
+    for (const entry of reviewEntries) expect(gitignore).toContain(entry);
   });
 });

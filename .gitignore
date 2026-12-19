@@ -25,6 +25,12 @@ build/
 # AI tool configs
 .serena/
 
+# JEV code-review sidecars (per-diff hashes; same entries the installer writes)
+.spec/reviews/
+.spec/specs/*/review/jev-review-*
+# This repository also keeps spec-phase JEV sidecars local (installed projects still track them)
+.spec/specs/*/review/jev-*
+
 # Generated SDD agent installs
 # Created by: npx sdd-mcp-server@latest install --all
 .claude/agents/
@@ -76,3 +82,9 @@ temp/
 
 # Claude Code local settings
 .claude/settings.local.json
+
+# BEGIN sdd-mcp generated agent files
+.claude/
+.omp/
+.sdd-mcp/
+# END sdd-mcp generated agent files

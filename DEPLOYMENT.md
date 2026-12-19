@@ -1,6 +1,6 @@
 # MCP SDD Server Deployment Guide
 
-This document provides comprehensive instructions for deploying the MCP SDD Server in various environments.
+This document explains how to deploy the MCP SDD Server in various environments.
 
 ## Quick Start
 
@@ -53,6 +53,16 @@ docker-compose up -d --scale sdd-mcp-server=3
 | `HOOK_TIMEOUT` | Hook execution timeout (ms) | `5000` | `10000` |
 | `REDIS_URL` | Redis connection URL | - | `redis://localhost:6379` |
 | `DATABASE_URL` | Database connection URL | - | `postgres://user:pass@host:5432/db` |
+| `SDD_JEV_ENABLED` | Enables the optional JEV advisory (`1`, `true`, `yes`, or `on`). Any other value disables it. Wins over `.spec/sdd-config.json` `{"jev":{"enabled":true}}` | unset (off) | `true` |
+| `SDD_JEV_API_KEY` | JEV API key. Read only from this variable | - | - |
+| `SDD_JEV_ALLOW_CODE` | Lets JEV send bounded code excerpts (same values as `SDD_JEV_ENABLED`) | unset (off) | `true` |
+| `SDD_JEV_TIMEOUT_MS` | JEV request timeout (ms), limited to 1000–15000 | `5000` | `8000` |
+| `SDD_EVIDENCE_MODE` | `verified`: the server runs each task's test command from `run.argv` and records the observed exit code. `self-reported`: the 5.5.0 evidence object is accepted. Wins over `.spec/sdd-config.json` `{"evidence":{"mode":...}}`. Any other value means `verified` plus a warning | `verified` | `self-reported` |
+| `SDD_EVIDENCE_TIMEOUT_MS` | Timeout for one evidence command (ms), limited to 5000–600000. Wins over `.spec/sdd-config.json` `{"evidence":{"timeoutMs":...}}`. The host must wait at least this long for a tool result; the Codex registration sets `tool_timeout_sec = 660` | `120000` | `300000` |
+
+See [Optional JEV advisory](docs/WORKFLOW.md#optional-jev-advisory) and [Verified execution evidence](docs/WORKFLOW.md#verified-execution-evidence).
+
+`.spec/sdd-config.json` may also hold `evidence.allowedCommands` (the programs the server may run; the default list is `node`, `npm`, `npx`, `pnpm`, `yarn`, `bun`, `jest`, `vitest`, `tsc`, `pytest`, `python`, `python3`, `go`, `cargo`, `make`, `mvn`, `gradle`, `dotnet`) `evidence.passEnv` (variable names that reach the test process although they look like secrets), and `evidence.verifyCommand` (a fixed argv the server runs at COMPLETE in verified mode, so COMPLETE may omit `run`). A list with an invalid entry is ignored as a whole, and the default applies.
 
 ### Advanced Configuration
 
@@ -515,6 +525,20 @@ curl http://localhost:9090/metrics
 
 ## Maintenance
 
+### Continuous integration
+CI runs these steps on Linux and macOS, in this order:
+
+```bash
+npm ci
+npm run build
+npm run typecheck   # strict TypeScript; any error fails the build
+npm run lint        # lint ratchet against scripts/lint-baseline.json
+npm test
+```
+
+The lint ratchet fails on any ESLint error, and on any warning count per file and rule that is above `scripts/lint-baseline.json`. After you fix warnings, run `npm run lint:baseline` to lower the recorded counts and commit the baseline. The command never raises a count. A missing or malformed baseline exits 2; `node scripts/lint-ratchet.mjs --init` writes a new one.
+
+
 ### Regular Tasks
 - Update dependencies monthly
 - Rotate logs weekly
@@ -540,4 +564,4 @@ docker-compose up -d --no-deps --remove-orphans
 curl http://localhost:3000/health
 ```
 
-For additional support and advanced configurations, consult the main documentation or contact the development team.
+For more help or advanced configurations, read the main documentation or contact the development team.

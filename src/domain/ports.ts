@@ -18,7 +18,7 @@ export interface FileSystemPort {
   exists(path: string): Promise<boolean>;
   mkdir(path: string): Promise<void>;
   readdir(path: string): Promise<string[]>;
-  stat(path: string): Promise<{ isFile(): boolean; isDirectory(): boolean }>;
+  stat(path: string): Promise<{ isFile(): boolean; isDirectory(): boolean; size?: number }>;
   realpath?(path: string): Promise<string>;
   unlink?(path: string): Promise<void>;
 }
@@ -26,7 +26,7 @@ export interface FileSystemPort {
 export interface TemplateEngine {
   compile(template: string): Promise<TemplateFunction>;
   render(template: string, data: Record<string, unknown>): Promise<string>;
-  registerHelper(name: string, helper: (...args: unknown[]) => string): void;
+  registerHelper(name: string, helper: (...args: never[]) => string): void;
 }
 
 export interface TemplateFunction {
@@ -56,6 +56,67 @@ export interface QualityAnalyzer {
   analyzeDataStructure(structure: object): Promise<QualityReport>;
   checkComplexity(code: string): Promise<number>;
   detectSpecialCases(code: string): Promise<string[]>;
+}
+
+/** The only JEV endpoint. No setting, env var, or argument may change it. */
+export const JEV_DECIDE_URL = 'https://jevtypesafeai.com/api/v1/decide';
+
+export interface JevHttpRequest {
+  url: string;
+  body: string;
+  headers: Readonly<Record<string, string>>;
+  timeoutMs: number;
+  maxResponseBytes: number;
+}
+
+export interface JevHttpResponse {
+  status: number;
+  body: string;
+}
+
+export type JevTransportErrorKind = 'network' | 'timeout' | 'too-large';
+
+/** Carries only a kind; never the underlying message, which could echo request headers. */
+export class JevTransportError extends Error {
+  constructor(readonly kind: JevTransportErrorKind) {
+    super(`JEV transport failure: ${kind}`);
+    this.name = 'JevTransportError';
+  }
+}
+
+export interface JevHttpPort {
+  /** One POST, no retry, no redirect following. Rejects only with JevTransportError. */
+  post(request: JevHttpRequest): Promise<JevHttpResponse>;
+}
+
+export type GitResult = { ok: true; stdout: Buffer } | { ok: false };
+
+export interface GitPort {
+  /** Runs one read-only git command without a shell, with optional stdin. Never rejects. */
+  run(args: readonly string[], cwd: string, input?: Buffer): Promise<GitResult>;
+}
+
+export interface ProcessRunRequest {
+  /** `argv[0]` is the program, resolved through `env.PATH`; the rest are literal arguments. */
+  readonly argv: readonly string[];
+  readonly cwd: string;
+  readonly env: Readonly<Record<string, string>>;
+  readonly timeoutMs: number;
+  readonly maxOutputBytes: number;
+}
+
+/**
+ * `output` is stdout and stderr interleaved in arrival order, capped at `maxOutputBytes`;
+ * `totalOutputBytes` counts everything the program wrote, including bytes dropped after the cap.
+ */
+export type ProcessRunResult =
+  | { readonly kind: 'exited'; readonly exitCode: number; readonly output: Buffer; readonly truncated: boolean; readonly totalOutputBytes: number; readonly durationMs: number }
+  | { readonly kind: 'timed-out'; readonly output: Buffer; readonly truncated: boolean; readonly totalOutputBytes: number; readonly durationMs: number }
+  | { readonly kind: 'spawn-failed'; readonly reason: 'not-found' | 'permission' | 'other'; readonly output: Buffer; readonly durationMs: number };
+
+export interface ProcessPort {
+  /** Runs one program without a shell, with no stdin. Never rejects. */
+  run(request: ProcessRunRequest): Promise<ProcessRunResult>;
 }
 
 export interface TaskTracker {

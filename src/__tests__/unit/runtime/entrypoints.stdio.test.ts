@@ -1,5 +1,5 @@
 import { spawn } from 'child_process';
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'path';
 
@@ -76,10 +76,14 @@ async function callTool(
   cwd: string,
   name: string,
   args: Record<string, unknown>,
+  claudeProjectDir?: string | null,
 ): Promise<JsonRpcResponse> {
+  const environment: NodeJS.ProcessEnv = { ...process.env, MCP_MODE: '1', FORCE_COLOR: '0' };
+  if (claudeProjectDir === null) delete environment.CLAUDE_PROJECT_DIR;
+  else if (claudeProjectDir !== undefined) environment.CLAUDE_PROJECT_DIR = claudeProjectDir;
   const child = spawn(process.execPath, [path.join(repositoryRoot, entrypoint)], {
     cwd,
-    env: { ...process.env, MCP_MODE: '1', FORCE_COLOR: '0' },
+    env: environment,
     stdio: ['pipe', 'pipe', 'pipe'],
   });
   const callRequests = [
@@ -131,6 +135,138 @@ describe.each(['sdd-entry.js', 'mcp-server.js'])('%s stdio runtime', (entrypoint
       },
     });
     expect(byName['sdd-spec-impl']).toHaveProperty('allOf');
+  });
+});
+
+describe('compiled stdio JEV advisory tool', () => {
+  const jevVariables = ['SDD_JEV_ENABLED', 'SDD_JEV_API_KEY', 'SDD_JEV_ALLOW_CODE', 'SDD_JEV_TIMEOUT_MS'] as const;
+  const saved = Object.fromEntries(jevVariables.map((name) => [name, process.env[name]]));
+  let projectRoot: string;
+  let serverCwd: string;
+
+  beforeEach(async () => {
+    for (const name of jevVariables) delete process.env[name];
+    // The server writes its own data/plugins directories into its cwd, so keep the project root separate.
+    const temporaryRoot = await mkdtemp(path.join(os.tmpdir(), 'sdd-stdio-jev-'));
+    projectRoot = path.join(temporaryRoot, 'project');
+    serverCwd = path.join(temporaryRoot, 'server');
+    await Promise.all([mkdir(projectRoot, { recursive: true }), mkdir(serverCwd, { recursive: true })]);
+  });
+  afterEach(async () => {
+    for (const name of jevVariables) {
+      if (saved[name] === undefined) delete process.env[name];
+      else process.env[name] = saved[name];
+    }
+    await rm(path.dirname(projectRoot), { recursive: true, force: true });
+  });
+
+  const call = async (args: Record<string, unknown>): Promise<Record<string, unknown>> => {
+    const response = await callTool('sdd-entry.js', serverCwd, 'sdd-jev-check', args, projectRoot);
+    return JSON.parse(response.result?.content?.[0]?.text ?? '{}') as Record<string, unknown>;
+  };
+
+  it('reports disabled by default and creates nothing in the project', async () => {
+    await expect(call({ check: 'requirements', featureName: 'payments' })).resolves.toMatchObject({
+      check: 'requirements', status: 'unavailable', reason: 'disabled', line: 'JEV: unavailable (disabled)', persisted: false,
+    });
+    await expect(call({ check: 'commit' })).resolves.toMatchObject({ status: 'skipped', skipReason: 'disabled', line: null });
+    await expect(readdir(projectRoot)).resolves.toEqual([]);
+  });
+
+  it('reports no-key when enabled without a key and still creates nothing', async () => {
+    process.env.SDD_JEV_ENABLED = '1';
+    await expect(call({ check: 'security', findings: [{ id: 'F1', path: 'src/a.ts', line: 1, title: 't', severity: 'high' }] }))
+      .resolves.toMatchObject({ check: 'security', status: 'unavailable', reason: 'no-key', line: 'JEV: unavailable (no-key)' });
+    await expect(readdir(projectRoot)).resolves.toEqual([]);
+  });
+
+  it('rejects arguments that violate the published schema before running anything', async () => {
+    const response = await callTool('sdd-entry.js', serverCwd, 'sdd-jev-check', { check: 'requirements' }, projectRoot);
+    expect(JSON.stringify(response)).toMatch(/featureName|InvalidParams|Validation failed/);
+    await expect(readdir(projectRoot)).resolves.toEqual([]);
+  });
+});
+
+describe('compiled stdio workspace selection', () => {
+  const completeDescription = [
+    'The goal is to solve misplaced project workflow state for developers and users.',
+    'This feature provides project-specific specification storage and supports context retrieval.',
+    'Success criteria measure that 100% of state and context remain in the selected project.',
+  ].join(' ');
+
+  it('initializes, reports, and loads context from CLAUDE_PROJECT_DIR instead of cwd', async () => {
+    const temporaryRoot = await mkdtemp(path.join(os.tmpdir(), 'sdd-stdio-workspace-'));
+    const configRoot = path.join(temporaryRoot, 'config');
+    const projectRoot = path.join(temporaryRoot, 'project');
+    await Promise.all([
+      mkdir(configRoot, { recursive: true }),
+      mkdir(projectRoot, { recursive: true }),
+    ]);
+
+    try {
+      const initializedResponse = await callTool('sdd-entry.js', configRoot, 'sdd-init', {
+        featureName: 'global-root-smoke',
+        description: completeDescription,
+      }, projectRoot);
+      expect(JSON.parse(initializedResponse.result?.content?.[0]?.text ?? '{}')).toMatchObject({
+        status: 'initialized',
+        featureName: 'global-root-smoke',
+      });
+
+      const statusResponse = await callTool(
+        'sdd-entry.js',
+        configRoot,
+        'sdd-status',
+        { featureName: 'global-root-smoke' },
+        projectRoot,
+      );
+      expect(JSON.parse(statusResponse.result?.content?.[0]?.text ?? '{}')).toMatchObject({
+        featureName: 'global-root-smoke',
+        currentPhase: 'init',
+      });
+
+      const contextResponse = await callTool(
+        'sdd-entry.js',
+        configRoot,
+        'sdd-context-load',
+        { featureName: 'global-root-smoke' },
+        projectRoot,
+      );
+      expect(JSON.parse(contextResponse.result?.content?.[0]?.text ?? '{}').content)
+        .toContain('# SDD Context: global-root-smoke');
+      await expect(readFile(
+        path.join(projectRoot, '.spec', 'specs', 'global-root-smoke', 'spec.json'),
+        'utf8',
+      )).resolves.toContain(completeDescription);
+      await expect(readFile(path.join(configRoot, '.spec', 'specs', 'global-root-smoke', 'spec.json'), 'utf8'))
+        .rejects.toMatchObject({ code: 'ENOENT' });
+    } finally {
+      await rm(temporaryRoot, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    ['absent', null],
+    ['empty', ''],
+  ])('uses the process cwd when CLAUDE_PROJECT_DIR is %s', async (_label, projectDirectory) => {
+    const workingRoot = await mkdtemp(path.join(os.tmpdir(), 'sdd-stdio-cwd-'));
+    const selectedFeature = `cwd-${_label}`;
+    try {
+      const response = await callTool('sdd-entry.js', workingRoot, 'sdd-init', {
+        featureName: selectedFeature,
+        description: completeDescription,
+      }, projectDirectory);
+      expect(JSON.parse(response.result?.content?.[0]?.text ?? '{}')).toMatchObject({
+        status: 'initialized',
+        featureName: selectedFeature,
+      });
+      await expect(readFile(
+        path.join(workingRoot, '.spec', 'specs', selectedFeature, 'spec.json'),
+        'utf8',
+      )).resolves.toContain(completeDescription);
+    } finally {
+      await rm(workingRoot, { recursive: true, force: true });
+    }
   });
 });
 

@@ -5,6 +5,8 @@ import { TYPES } from '../../infrastructure/di/types.js';
 import { FileSystemPort, LoggerPort } from '../../domain/ports.js';
 import { PhaseApprovals, Project } from '../../domain/types.js';
 import { SpecPathResolver } from './SpecPathResolver.js';
+import { resolveEvidenceSettings } from './EvidenceSettings.js';
+import { readProjectConfig } from './ProjectConfig.js';
 
 export type ContextLoadMode = 'compact' | 'standard' | 'full';
 export type ApprovablePhase = keyof PhaseApprovals;
@@ -101,8 +103,11 @@ interface WorkflowSpec {
   reviewCompleted: boolean;
   implementation?: {
     revision: number;
-    tasks: Record<string, { status: string; blocker?: string; dependencies: string[] }>;
+    /** `evidenceSources` lists who observed each recorded entry: `engine` or `caller`. */
+    tasks: Record<string, { status: string; blocker?: string; dependencies: string[]; evidenceSources: string[] }>;
   };
+  /** The project verify command, shown in the implementation handoff so a resumed agent completes with it. */
+  verifyCommand?: readonly string[];
 }
 interface DocumentSnapshot { name: string; relativePath: string; absolutePath: string; content: string }
 interface SelectedState { phase: EffectivePhase; status: PhaseStatus; documents: DocumentSnapshot[] }
@@ -173,6 +178,7 @@ export class ContextCompactionService {
     const specPath = path.join(resolved.featureRoot, 'spec.json');
     await resolver.assertContained(resolved.featureRoot, specPath);
     const spec = await this.readSpec(specPath, request.featureName);
+    if (spec.implementation) spec.verifyCommand = await this.verifyCommand(request.projectRoot);
     const selected = await this.selectState(resolved.featureRoot, spec, request, resolver);
     const sourceCharacters = selected.documents.reduce((total, document) => total + document.content.length, 0);
     const sourceFingerprint = this.hash(JSON.stringify({
@@ -183,6 +189,7 @@ export class ContextCompactionService {
       reviewRequired: spec.reviewRequired,
       reviewCompleted: spec.reviewCompleted,
       implementation: spec.implementation,
+      verifyCommand: spec.verifyCommand,
       sources: selected.documents.map(({ relativePath, content }) => [relativePath, content]),
     }));
     const fingerprint = this.hash(JSON.stringify({
@@ -326,10 +333,15 @@ export class ContextCompactionService {
               const dependencies = Array.isArray(task.dependencies)
                 ? task.dependencies.filter((dependency): dependency is string => typeof dependency === 'string')
                 : [];
+              const evidence = this.optionalRecord(task.evidence);
+              const evidenceSources = ['red', 'green', 'verification']
+                .filter((slot) => evidence[slot] !== undefined)
+                .map((slot) => (this.optionalRecord(evidence[slot]).source === 'engine' ? 'engine' : 'caller'));
               return [taskNumber, {
                 status: typeof task.status === 'string' ? task.status : 'pending',
                 blocker: typeof task.blocker === 'string' ? task.blocker : undefined,
                 dependencies,
+                evidenceSources,
               }];
             })),
           }
@@ -590,10 +602,26 @@ export class ContextCompactionService {
     const completed = tasks.filter(([, task]) => task.status === 'completed').length;
     const active = tasks.filter(([, task]) => ['in-progress', 'red-observed', 'green-observed'].includes(task.status));
     const blocked = tasks.filter(([, task]) => task.status === 'blocked');
-    const details = [...active, ...blocked].slice(0, 20)
-      .map(([taskNumber, task]) => `- ${taskNumber}: ${task.status}${this.blockerSummary(task.blocker)}`)
+    // Completed tasks are listed only once evidence exists, so features without it render exactly as before.
+    const anyEvidence = tasks.some(([, task]) => task.evidenceSources.length > 0);
+    const done = anyEvidence ? tasks.filter(([, task]) => task.status === 'completed') : [];
+    const details = [...done, ...active, ...blocked].slice(0, 20)
+      .map(([taskNumber, task]) => `- ${taskNumber}: ${task.status}${this.evidenceLabel(task)}${this.blockerSummary(task.blocker)}`)
       .join('\n');
-    return `- Revision: ${spec.implementation.revision}\n- Completed: ${completed}/${tasks.length}\n- Active: ${active.length}\n- Blocked: ${blocked.length}${details ? `\n${details}` : ''}`;
+    const verify = spec.verifyCommand ? `\n- Verify command: ${spec.verifyCommand.join(' ')}` : '';
+    return `- Revision: ${spec.implementation.revision}\n- Completed: ${completed}/${tasks.length}\n- Active: ${active.length}\n- Blocked: ${blocked.length}${verify}${details ? `\n${details}` : ''}`;
+  }
+
+  /** Read from project config alone: the command is not affected by environment overrides. */
+  private async verifyCommand(projectRoot: string): Promise<readonly string[] | undefined> {
+    return resolveEvidenceSettings({}, await readProjectConfig(projectRoot, this.fileSystem)).verifyCommand;
+  }
+
+  /** A completed task is `verified` only when every recorded entry was observed by the engine. */
+  private evidenceLabel(task: { status: string; evidenceSources: string[] }): string {
+    if (task.status !== 'completed') return '';
+    const verified = task.evidenceSources.length > 0 && task.evidenceSources.every((source) => source === 'engine');
+    return verified ? ' (verified)' : ' (self-reported)';
   }
 
   private blockerSummary(blocker: string | undefined): string {

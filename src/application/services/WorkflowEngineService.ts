@@ -2,12 +2,15 @@ import { createHash } from 'node:crypto';
 import { readFile, rmdir, stat, unlink } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
-import { injectable, inject } from 'inversify';
+import { injectable, inject, optional } from 'inversify';
 import { TYPES } from '../../infrastructure/di/types.js';
 import {
-  ExecutionEvidence, PhaseRecord, Project, TaskStatus, WorkflowPhase,
+  ExecutionEvidence, PhaseRecord, Project, TaskStatus, WorkflowPhase, type EvidenceClassification, type EvidenceSource, type TreeBinding,
 } from '../../domain/types.js';
-import { ProjectRepository, LoggerPort, FileSystemPort } from '../../domain/ports.js';
+import type { EvidenceRunner, ObservedEvidence } from './EvidenceRunner.js';
+import { resolveEvidenceSettings, type EvidenceMode, type EvidenceSettings } from './EvidenceSettings.js';
+import { readProjectConfig } from './ProjectConfig.js';
+import { ProjectRepository, LoggerPort, FileSystemPort, type GitPort } from '../../domain/ports.js';
 import {
   ContextCompactionService,
   type ApprovablePhase,
@@ -15,14 +18,40 @@ import {
   type ContextLoadResult,
 } from './ContextCompactionService.js';
 import { InvalidFeatureNameError, SpecPathResolver, validateFeatureName } from './SpecPathResolver.js';
-import { WorkflowValidationService, type DesignValidationResult } from './WorkflowValidationService.js';
+import { WorkflowValidationService, taskAcceptanceCriteria, type DesignValidationResult } from './WorkflowValidationService.js';
 import { GovernanceError } from './WorkflowErrors.js';
+import { assertTreeBinding, parseTreeBinding, serializeTreeBinding } from './TreeBindingCodec.js';
+import { DEFAULT_TREE_DEADLINE_MS, compareTree } from './WorkingTreeFingerprint.js';
+import { unmatchedArtifacts } from './ObservedArtifactCheck.js';
 import { FilesystemLockCompromisedError, withFilesystemLock } from '../../utils/withFilesystemLock.js';
 
 const PHASES: ApprovablePhase[] = ['requirements', 'design', 'tasks'];
 const JOURNAL_LIMIT = 4 * 1024 * 1024;
 const JOURNAL_FILE_LIMIT = 24 * 1024 * 1024;
 const PHASE_CONTENT_CHARACTER_LIMIT = 1_048_576;
+const EVIDENCE_ACTIONS: ReadonlySet<string> = new Set(['record-red', 'record-green', 'complete']);
+const TREE_ACTIONS: ReadonlySet<string> = new Set(['start', 'record-red', 'record-green', 'complete']);
+
+/** What a transition check needs beyond the spec: the tree observed for this action and the resolved settings. */
+interface TransitionContext {
+  readonly tree: TreeBinding | undefined;
+  readonly settings: EvidenceSettings;
+  /** Completion artifacts with no change since start; undefined when the check could not run. */
+  readonly unmatched?: readonly string[];
+}
+
+const MAX_DRIFT_PATHS = 50;
+
+const sameArgv = (a: readonly string[], b: readonly string[]): boolean => a.length === b.length && a.every((element, index) => element === b[index]);
+
+/** Attaches the observed tree; only the verification record keeps dirty entries, which drift and artifact checks rebuild. */
+function bindEvidence(evidence: ExecutionEvidence, tree: TreeBinding | undefined, keepDirty: boolean): ExecutionEvidence {
+  if (!tree) return evidence;
+  if (tree.status === 'unavailable' || keepDirty) return { ...evidence, workingTree: tree };
+  return { ...evidence, workingTree: { status: 'bound', sha256: tree.sha256, head: tree.head, prefix: tree.prefix } };
+}
+/** Held for a whole task action, command included, so one feature never runs two evidence commands at once. */
+const EVIDENCE_RUN_LOCK = '.evidence-run.lock';
 
 export type NextAction =
   | { kind: 'submit-phase' | 'revise-phase' | 'request-approval'; phase: ApprovablePhase }
@@ -72,12 +101,72 @@ export interface DurableFeatureStatus {
   readonly nextAction: NextAction; readonly blockers: readonly string[];
   readonly phases: Record<ApprovablePhase, PhaseRecord & { observedArtifactSha256?: string }>;
   readonly checkpoint: { required: boolean; reviewed: boolean; reviewedRevision?: number; reviewedArtifactSha256?: string };
-  readonly implementation?: { revision: number; completed: number; total: number; active: number; blocked: number };
+  readonly implementation?: { revision: number; completed: number; total: number; active: number; blocked: number; tasks?: Readonly<Record<string, TaskEvidenceStatus>> };
+  /** The mode the server resolved for this project: who may supply task evidence. */
+  readonly evidenceMode?: EvidenceMode;
+  /** The project's fixed completion command, when `.spec/sdd-config.json` sets a valid one. */
+  readonly verifyCommand?: readonly string[];
+  /** Paths changed since the latest verified completion; status reports, the human decides. */
+  readonly verificationDrift?: VerificationDrift;
+  /** Present when a completed task exists but the tree cannot be compared, so silence is never read as verified. */
+  readonly verificationBinding?: 'unavailable';
+}
+export interface VerificationDrift {
+  readonly taskNumber: string;
+  readonly changedPaths: readonly string[];
+  readonly pathsTruncated: boolean;
+  readonly pathsUnavailable?: true;
+}
+/** Per-task view of recorded evidence: which side observed each entry. */
+export interface TaskEvidenceStatus {
+  readonly status: TaskStatus;
+  readonly evidence: { readonly red?: EvidenceSource; readonly green?: EvidenceSource; readonly verification?: EvidenceSource };
+  readonly redClassification?: EvidenceClassification;
+  /** `bound` when the latest evidence (or the start, before any evidence) carries a working-tree fingerprint. */
+  readonly binding: TreeBindingStatus;
+}
+export type TreeBindingStatus = 'bound' | 'unbound';
+/** Read-only view for advisory checks; carries no handle that can mutate workflow state. */
+export interface AdvisorySnapshot {
+  readonly featureName: string;
+  readonly description: string;
+  readonly phase: ApprovablePhase;
+  readonly revision: number;
+  readonly recordedSha256?: string;
+  readonly observedSha256?: string;
+  readonly validationStatus: PhaseRecord['validation']['status'];
+  readonly content: string;
+  readonly requirementsContent?: string;
+  readonly designContent?: string;
+  readonly implementation?: {
+    readonly revision: number;
+    readonly tasks: Readonly<Record<string, { readonly status: TaskStatus; readonly tddRequired: boolean; readonly acceptanceCriteria: string; readonly red?: AdvisoryRedEntry }>>;
+  };
+}
+/** The recorded RED as advisory checks see it: who observed it and what the runner printed. */
+export interface AdvisoryRedEntry {
+  readonly source: EvidenceSource;
+  readonly command: string;
+  readonly exitCode: number;
+  readonly outputExcerpt?: string;
+  readonly outputSha256?: string;
+  readonly redClassification?: EvidenceClassification;
 }
 export interface RecordTaskProgressRequest extends FeatureRequest {
   readonly taskNumber: string; readonly action: 'start' | 'record-red' | 'record-green' | 'complete' | 'block';
   readonly expectedRevision: number; readonly evidence?: { command: string; exitCode: number; summary: string };
+  /** The test command the server runs itself; required for evidence actions in verified mode. */
+  readonly run?: { readonly argv: readonly string[] };
   readonly affectedArtifacts?: string[]; readonly blocker?: string;
+}
+/** What the server observed when it ran the evidence command; echoed in results and error details. */
+export interface ObservedEvidenceResult {
+  readonly exitCode?: number; readonly outputSha256?: string; readonly outputExcerpt: string; readonly durationMs: number;
+  readonly truncated?: boolean; readonly redactions?: number; readonly classification?: EvidenceClassification; readonly spawnFailed?: string;
+}
+export interface RecordTaskProgressResult {
+  featureName: string; taskNumber: string; taskState: TaskStatus; revision: number; nextAction: NextAction; handoff: HandoffPublication;
+  evidenceMode?: EvidenceMode; observed?: ObservedEvidenceResult; warnings?: readonly string[];
 }
 interface WorkflowSpecV5 extends Record<string, unknown> {
   schema_version: 5; feature_name: string; description: string; language: string; phase: WorkflowPhase;
@@ -89,13 +178,15 @@ interface WorkflowSpecV5 extends Record<string, unknown> {
     tasks: Record<string, {
       title: string; tdd_required: boolean; dependencies: string[]; status: TaskStatus; blocker?: string;
       blocked_from?: 'in-progress' | 'red-observed' | 'green-observed'; evidence: { red?: ExecutionEvidence; green?: ExecutionEvidence; verification?: ExecutionEvidence };
-      planned_artifacts: string[]; observed_artifacts: string[];
+      planned_artifacts: string[]; observed_artifacts: string[]; start_tree?: TreeBinding;
     }>;
   };
 }
+type SpecTask = NonNullable<WorkflowSpecV5['implementation']>['tasks'][string];
 interface JournalBytes { base64: string; sha256: string }
 interface SubmissionJournal { schema_version: 1; spec: { prior: JournalBytes; next: JournalBytes }; artifact: { prior: JournalBytes | null; next: JournalBytes } }
 const VALIDATION_STATUSES = new Set(['not-run', 'passed', 'failed', 'legacy-accepted'] as const);
+const isNonNegativeInteger = (field: unknown): boolean => Number.isInteger(field) && (field as number) >= 0;
 const TASK_STATUSES = new Set<TaskStatus>([
   'pending',
   'in-progress',
@@ -115,7 +206,15 @@ export class WorkflowEngineService {
     @inject(TYPES.ContextCompactionService) private readonly contextCompactionService: ContextCompactionService,
     @inject(TYPES.LoggerPort) private readonly logger: LoggerPort,
     @inject(TYPES.FileSystemPort) private readonly fileSystem?: FileSystemPort,
+    @inject(TYPES.EvidenceRunner) @optional() private readonly evidenceRunner?: EvidenceRunner,
+    /** The server environment for evidence settings and child processes; `{}` when not injected. */
+    @inject(TYPES.ProcessEnvironment) @optional() private readonly environment: Readonly<Record<string, string | undefined>> = {},
+    /** Read-only git for working-tree bindings; without it every binding is unavailable. */
+    @inject(TYPES.GitPort) @optional() private readonly git?: GitPort,
   ) {}
+
+  /** The working-tree observation deadline; tests shorten it. */
+  private readonly treeDeadlineMs: number = DEFAULT_TREE_DEADLINE_MS;
 
   async initializeFeature(request: InitializeFeatureRequest): Promise<Project> {
     validateFeatureName(request.featureName);
@@ -145,7 +244,10 @@ export class WorkflowEngineService {
     await resolver.assertContained(resolved.specsRoot, initializationLock);
 
     return withFilesystemLock(initializationLock, async (lease) => {
-      if (await this.fileSystem!.exists(resolved.featureRoot)) {
+      // Older versions left empty feature directories behind; reuse those, never populated ones.
+      const occupied = await this.fileSystem!.exists(resolved.featureRoot)
+        && (await this.fileSystem!.readdir(resolved.featureRoot)).length > 0;
+      if (occupied) {
         throw new GovernanceError('StateInvariantViolation', `Feature already exists: ${request.featureName}`);
       }
       await this.fileSystem!.mkdir(resolved.featureRoot);
@@ -192,13 +294,13 @@ export class WorkflowEngineService {
       await this.assertNoApprovedArtifactDrift(featureRoot, spec);
       const record = spec.approvals[request.phase];
       this.assertPriorApproved(request.phase, spec.approvals);
-      if (record.approved) throw new GovernanceError('PhaseNotApproved', `${request.phase} is already approved`);
-      if (record.revision !== request.expectedRevision) throw new GovernanceError('RevisionConflict', `Expected revision ${request.expectedRevision}, found ${record.revision}`);
+      if (record.approved) throw new GovernanceError('PhaseNotApproved', `${request.phase} is already approved. Reload status and continue with the next phase.`);
+      if (record.revision !== request.expectedRevision) throw new GovernanceError('RevisionConflict', `Expected revision ${request.expectedRevision}, found ${record.revision}. Reload status and submit again with the current revision.`);
       const artifactPath = path.join(featureRoot, `${request.phase}.md`);
       const priorArtifact = await this.readOptional(artifactPath);
       const observedHash = priorArtifact === null ? null : sha256(priorArtifact);
       if (observedHash !== request.expectedArtifactSha256) {
-        throw new GovernanceError('ArtifactDrift', `${request.phase}.md changed since it was observed`, { observedArtifactSha256: observedHash });
+        throw new GovernanceError('ArtifactDrift', `${request.phase}.md changed since it was observed. Reread the artifact and submit again with its current content.`, { observedArtifactSha256: observedHash });
       }
       if (request.phase === 'tasks') {
         if (typeof request.reviewTestCases !== 'boolean') throw new GovernanceError('InvalidParams', 'reviewTestCases is required for tasks');
@@ -243,22 +345,22 @@ export class WorkflowEngineService {
     return this.withLockedFeature(request.projectRoot, request.featureName, true, async ({ featureRoot, spec, commitSpec }) => {
       await this.assertNoApprovedArtifactDrift(featureRoot, spec);
       const record = spec.approvals[request.phase];
-      if (!record.generated) throw new GovernanceError('PhaseNotApproved', `${request.phase} has not been submitted`);
-      if (record.revision !== request.expectedRevision) throw new GovernanceError('RevisionConflict', 'The reviewed revision is stale');
-      if (record.artifactSha256 !== request.expectedArtifactSha256) throw new GovernanceError('ArtifactDrift', 'The reviewed artifact hash is stale');
+      if (!record.generated) throw new GovernanceError('PhaseNotApproved', `${request.phase} has not been submitted. Submit the phase artifact before approval.`);
+      if (record.revision !== request.expectedRevision) throw new GovernanceError('RevisionConflict', 'The reviewed revision is stale. Reload status and review the current revision.');
+      if (record.artifactSha256 !== request.expectedArtifactSha256) throw new GovernanceError('ArtifactDrift', 'The reviewed artifact hash is stale. Reload status and review the current artifact.');
       const artifact = await this.requireArtifact(featureRoot, request.phase);
-      if (sha256(artifact) !== record.artifactSha256) throw new GovernanceError('ArtifactDrift', `${request.phase}.md differs from the submitted artifact`);
+      if (sha256(artifact) !== record.artifactSha256) throw new GovernanceError('ArtifactDrift', `${request.phase}.md differs from the submitted artifact. Inspect the changed artifact, then revise it in its phase Skill.`);
       this.assertPriorApproved(request.phase, spec.approvals);
-      if (record.validation.status !== 'passed' && record.validation.status !== 'legacy-accepted') throw new GovernanceError('PhaseValidationFailed', `${request.phase} did not pass validation`, { blockers: record.validation.blockers });
+      if (record.validation.status !== 'passed' && record.validation.status !== 'legacy-accepted') throw new GovernanceError('PhaseValidationFailed', `${request.phase} did not pass validation. Fix the listed blockers and submit the phase again.`, { blockers: record.validation.blockers });
       if (record.validation.status === 'passed') {
         const upstream = await this.readUpstream(featureRoot, request.phase);
         const validation = this.validate(request.phase, artifact, upstream.requirements, upstream.design);
-        if (validation.status !== 'passed') throw new GovernanceError('PhaseValidationFailed', `${request.phase} no longer validates`, { blockers: validation.blockers });
+        if (validation.status !== 'passed') throw new GovernanceError('PhaseValidationFailed', `${request.phase} no longer validates. Fix the listed blockers and submit the phase again.`, { blockers: validation.blockers });
       }
       const checkpoint = spec.checkpoints.test_cases;
       if (request.phase === 'tasks' && spec.workflow_options.review_test_cases === true &&
           (!checkpoint.reviewed || checkpoint.reviewed_revision !== record.revision || checkpoint.reviewed_artifact_sha256 !== record.artifactSha256)) {
-        throw new GovernanceError('PhaseNotApproved', 'The current tasks revision requires explicit test-case review');
+        throw new GovernanceError('PhaseNotApproved', 'The current tasks revision requires explicit test-case review. Record the test-case review decision before approving tasks.');
       }
       if (!record.approved) {
         spec.approvals[request.phase] = { ...record, approved: true };
@@ -276,15 +378,15 @@ export class WorkflowEngineService {
       await this.assertNoApprovedArtifactDrift(featureRoot, spec);
       const tasks = spec.approvals.tasks;
       if (spec.workflow_options.review_test_cases !== true) throw new GovernanceError('StateInvariantViolation', 'Test-case review is not required');
-      if (!tasks.generated) throw new GovernanceError('PhaseNotApproved', 'Tasks are not ready for test-case review');
-      if (tasks.revision !== request.expectedTasksRevision) throw new GovernanceError('RevisionConflict', 'The tasks review revision is stale');
-      if (tasks.artifactSha256 !== request.expectedArtifactSha256 || sha256(await this.requireArtifact(featureRoot, 'tasks')) !== request.expectedArtifactSha256) throw new GovernanceError('ArtifactDrift', 'The tasks artifact changed before review');
+      if (!tasks.generated) throw new GovernanceError('PhaseNotApproved', 'Tasks are not generated yet. Submit the tasks phase before test-case review.');
+      if (tasks.revision !== request.expectedTasksRevision) throw new GovernanceError('RevisionConflict', 'The tasks review revision is stale. Reload status and review the current tasks revision.');
+      if (tasks.artifactSha256 !== request.expectedArtifactSha256 || sha256(await this.requireArtifact(featureRoot, 'tasks')) !== request.expectedArtifactSha256) throw new GovernanceError('ArtifactDrift', 'The tasks artifact changed before review. Reload status and review the current tasks artifact.');
       const checkpoint = spec.checkpoints.test_cases;
       const alreadyReviewed = checkpoint.reviewed
         && checkpoint.reviewed_revision === tasks.revision
         && checkpoint.reviewed_artifact_sha256 === tasks.artifactSha256;
       if (!alreadyReviewed) {
-        if (tasks.validation.status !== 'passed' || !spec.approvals.design.approved || tasks.approved) throw new GovernanceError('PhaseNotApproved', 'Tasks are not ready for test-case review');
+        if (tasks.validation.status !== 'passed' || !spec.approvals.design.approved || tasks.approved) throw new GovernanceError('PhaseNotApproved', 'Tasks are not ready for test-case review. Submit passing tasks after design approval and before tasks approval.');
         spec.checkpoints.test_cases = { required: true, reviewed: true, reviewed_at: new Date().toISOString(), reviewed_revision: tasks.revision, reviewed_artifact_sha256: tasks.artifactSha256 };
         spec.updated_at = new Date().toISOString();
         await commitSpec(spec);
@@ -301,11 +403,11 @@ export class WorkflowEngineService {
     return this.withLockedFeature(request.projectRoot, request.featureName, true, async ({ featureRoot, spec, commitSpec }) => {
       await this.assertNoApprovedArtifactDrift(featureRoot, spec);
       const tasksRecord = spec.approvals.tasks;
-      if (!tasksRecord.approved) throw new GovernanceError('PhaseNotApproved', 'Tasks are not approved');
-      if (sha256(await this.requireArtifact(featureRoot, 'tasks')) !== tasksRecord.artifactSha256) throw new GovernanceError('ArtifactDrift', 'Approved tasks artifact has drifted');
+      if (!tasksRecord.approved) throw new GovernanceError('PhaseNotApproved', 'Tasks are not approved. Approve the tasks phase before starting implementation.');
+      if (sha256(await this.requireArtifact(featureRoot, 'tasks')) !== tasksRecord.artifactSha256) throw new GovernanceError('ArtifactDrift', 'Approved tasks artifact has drifted. Inspect the changed artifact, then revise it in the tasks phase Skill.');
       if (spec.workflow_options.review_test_cases === true) {
         const cp = spec.checkpoints.test_cases;
-        if (!cp.reviewed || cp.reviewed_revision !== tasksRecord.revision || cp.reviewed_artifact_sha256 !== tasksRecord.artifactSha256) throw new GovernanceError('PhaseNotApproved', 'Tasks review checkpoint is stale');
+        if (!cp.reviewed || cp.reviewed_revision !== tasksRecord.revision || cp.reviewed_artifact_sha256 !== tasksRecord.artifactSha256) throw new GovernanceError('PhaseNotApproved', 'Tasks review checkpoint is stale. Record test-case review for the current tasks revision.');
       }
       if (!spec.implementation) {
         const content = await this.requireArtifact(featureRoot, 'tasks');
@@ -315,14 +417,14 @@ export class WorkflowEngineService {
           if (current.status !== 'passed') {
             throw new GovernanceError(
               'PhaseValidationFailed',
-              'Approved tasks no longer satisfy the executable task contract',
+              'Approved tasks no longer satisfy the executable task contract. Fix the listed blockers in the tasks phase Skill.',
               { blockers: current.blockers },
             );
           }
           return Object.entries(current.tasks).map(([id, task]) => ({ id, ...task }));
         })();
-        if (parsed.length === 0) throw new GovernanceError('LegacyTaskConflict', 'Tasks artifact contains no executable leaf tasks');
-        const taskStates: WorkflowSpecV5['implementation']['tasks'] = {};
+        if (parsed.length === 0) throw new GovernanceError('LegacyTaskConflict', 'Tasks artifact contains no executable leaf tasks. Add at least one executable task in the tasks phase Skill.');
+        const taskStates: NonNullable<WorkflowSpecV5['implementation']>['tasks'] = {};
         for (const task of parsed) {
           taskStates[task.id] = {
             title: task.title, tdd_required: task.tddRequired, dependencies: [...task.dependencies],
@@ -343,33 +445,119 @@ export class WorkflowEngineService {
     });
   }
 
-  async recordTaskProgress(request: RecordTaskProgressRequest): Promise<{ featureName: string; taskNumber: string; taskState: TaskStatus; revision: number; nextAction: NextAction; handoff: HandoffPublication }> {
-    return this.withLockedFeature(request.projectRoot, request.featureName, true, async ({ featureRoot, spec, commitSpec }) => {
+  /**
+   * Task actions on one feature are serialized by the evidence-run lock, so a command runs at most once at a time.
+   * The command itself runs outside the feature lock, which stays free for status, JEV, and handoff reads;
+   * the transition is checked before the run and again, against the current revision, before the commit.
+   */
+  async recordTaskProgress(original: RecordTaskProgressRequest): Promise<RecordTaskProgressResult> {
+    return this.withEvidenceRunLock(original.projectRoot, original.featureName, async () => {
+      const request = await this.withVerifyCommand(original);
+      // The tree is observed before the command runs and outside the feature lock, so status reads stay free.
+      const { tree, unmatched } = await this.observeForAction(request);
+      const outcome = request.run && EVIDENCE_ACTIONS.has(request.action) ? await this.observeBeforeCommit(request, request.run, tree, unmatched) : undefined;
+      return this.commitTaskProgress(request, outcome, tree, unmatched);
+    });
+  }
+
+  /** In verified mode, completion without a run uses the project verify command; the transition check compares any run with it. */
+  private async withVerifyCommand(request: RecordTaskProgressRequest): Promise<RecordTaskProgressRequest> {
+    if (request.action !== 'complete' || request.run) return request;
+    const settings = await this.evidenceSettings(path.resolve(request.projectRoot));
+    return settings.mode === 'verified' && settings.verifyCommand ? { ...request, run: { argv: [...settings.verifyCommand] } } : request;
+  }
+
+  /**
+   * One tree scan for a tree action. For completion with a bound start and current tree, also the named artifacts
+   * that did not change since start; undefined when either tree is unbound or the path set is unavailable,
+   * and the 6.0.0 rule then applies.
+   */
+  private async observeForAction(request: RecordTaskProgressRequest): Promise<{ tree?: TreeBinding; unmatched?: readonly string[] }> {
+    if (!TREE_ACTIONS.has(request.action)) return {};
+    const projectRoot = path.resolve(request.projectRoot);
+    const start = request.action === 'complete' && this.git && this.fileSystem
+      ? await this.withLockedFeature(request.projectRoot, request.featureName, false, async ({ spec }) => spec.implementation?.tasks[request.taskNumber]?.start_tree)
+      : undefined;
+    const { tree, changed } = await compareTree(this.git, projectRoot, start, this.treeDeadlineMs);
+    if (request.action !== 'complete' || tree.status !== 'bound' || changed.status !== 'ok' || !this.fileSystem) return { tree };
+    const fileSystem = this.fileSystem;
+    const specsRoot = path.join(projectRoot, '.spec', 'specs');
+    // A spec path only needs to exist, so a symlink out of the specs root must not satisfy it.
+    const specPathExists = async (file: string): Promise<boolean> => {
+      const absolute = path.join(projectRoot, file);
+      try {
+        await new SpecPathResolver(fileSystem).assertContained(specsRoot, absolute);
+      } catch {
+        return false;
+      }
+      return fileSystem.exists(absolute);
+    };
+    return { tree, unmatched: await unmatchedArtifacts(this.normalizeArtifacts(request.affectedArtifacts ?? []), changed.paths, specPathExists) };
+  }
+
+  private async observeBeforeCommit(request: RecordTaskProgressRequest, run: NonNullable<RecordTaskProgressRequest['run']>, tree: TreeBinding | undefined, unmatched: readonly string[] | undefined): Promise<ObservedEvidence> {
+    const { projectRoot, settings } = await this.withLockedFeature(request.projectRoot, request.featureName, false, async ({ projectRoot, featureRoot, spec }) => {
       await this.assertNoApprovedArtifactDrift(featureRoot, spec);
-      const implementation = spec.implementation;
-      if (!implementation) throw new GovernanceError('TaskTransitionInvalid', 'Implementation has not started');
-      if (implementation.revision !== request.expectedRevision) throw new GovernanceError('RevisionConflict', 'Implementation revision is stale');
-      const task = implementation.tasks[request.taskNumber];
-      if (!task) throw new GovernanceError('TaskTransitionInvalid', `Unknown task ${request.taskNumber}`);
-      const incomplete = task.dependencies.filter((dependency) => implementation.tasks[dependency]?.status !== 'completed');
-      if (request.action === 'start' && incomplete.length > 0) throw new GovernanceError('TaskDependencyIncomplete', 'Task dependencies are incomplete', { dependencies: incomplete });
-      const prior = task.status;
+      const settings = await this.evidenceSettings(projectRoot);
+      this.assertTransition(spec, request, { tree, settings, unmatched });
+      return { projectRoot, settings };
+    });
+    return this.runEvidence(run.argv, projectRoot, settings);
+  }
+
+  /** Every precondition of the action, without mutating the spec. */
+  private assertTransition(spec: WorkflowSpecV5, request: RecordTaskProgressRequest, context: TransitionContext) {
+    const implementation = spec.implementation;
+    if (!implementation) throw new GovernanceError('TaskTransitionInvalid', 'Implementation has not started. Start implementation before changing task state.');
+    if (implementation.revision !== request.expectedRevision) throw new GovernanceError('RevisionConflict', 'Implementation revision is stale. Reload status and submit again with the current revision.');
+    const task = implementation.tasks[request.taskNumber];
+    if (!task) throw new GovernanceError('TaskTransitionInvalid', `Unknown task ${request.taskNumber}. Use a task number from the approved tasks artifact.`);
+    const incomplete = task.dependencies.filter((dependency) => implementation.tasks[dependency]?.status !== 'completed');
+    if (request.action === 'start' && incomplete.length > 0) throw new GovernanceError('TaskDependencyIncomplete', 'Task dependencies are incomplete. Complete the listed dependency tasks first.', { dependencies: incomplete });
+    const prior = task.status;
+    this.assertEvidenceActionAllowed(task, request, prior, context.settings.mode);
+    this.assertContinuity(task, request, context);
+    this.assertVerifyCommand(request, context.settings);
+    if (request.action === 'complete' && context.unmatched && context.unmatched.length > 0) {
+      throw new GovernanceError('ObservedArtifactMismatch', 'Name only artifacts that changed since the task started. Remove the listed paths or make the change first.', { unmatched: [...context.unmatched] });
+    }
+    return { implementation, task, prior };
+  }
+
+  private assertEvidenceActionAllowed(task: NonNullable<WorkflowSpecV5['implementation']>['tasks'][string], request: RecordTaskProgressRequest, prior: TaskStatus, mode: EvidenceMode): void {
+    if (request.action === 'record-red' && (!task.tdd_required || !this.canRecordRed(task.evidence.red, prior))) this.invalidTransition(request.action, prior);
+    if (request.action === 'record-green' && (!task.tdd_required || prior !== 'red-observed')) this.invalidTransition(request.action, prior);
+    if (request.action === 'record-green' && mode === 'verified') this.assertRedNotSetup(task.evidence.red);
+    if (request.action !== 'complete') return;
+    if (prior !== (task.tdd_required ? 'green-observed' : 'in-progress')) this.invalidTransition(request.action, prior);
+    if (task.planned_artifacts.length > 0 && this.normalizeArtifacts(request.affectedArtifacts ?? []).length === 0) {
+      throw new GovernanceError('TaskTransitionInvalid', 'At least one observed artifact is required. Name the changed artifacts when completing the task.');
+    }
+  }
+
+  private async commitTaskProgress(request: RecordTaskProgressRequest, outcome: ObservedEvidence | undefined, tree: TreeBinding | undefined, unmatched: readonly string[] | undefined): Promise<RecordTaskProgressResult> {
+    return this.withLockedFeature(request.projectRoot, request.featureName, true, async ({ projectRoot, featureRoot, spec, commitSpec }) => {
+      await this.assertNoApprovedArtifactDrift(featureRoot, spec);
+      const settings = await this.evidenceSettings(projectRoot);
+      let observed: ObservedEvidenceResult | undefined;
+      const { implementation, task, prior } = this.assertTransition(spec, request, { tree, settings, unmatched });
       if (request.action === 'start') {
-        if (prior === 'pending') task.status = 'in-progress';
+        if (prior === 'pending') { task.status = 'in-progress'; if (tree) task.start_tree = tree; }
         else if (prior === 'blocked' && task.blocked_from) { task.status = task.blocked_from; delete task.blocker; delete task.blocked_from; }
         else this.invalidTransition(request.action, prior);
       } else if (request.action === 'record-red') {
-        if (!task.tdd_required || prior !== 'in-progress' || !request.evidence || request.evidence.exitCode === 0) this.invalidTransition(request.action, prior);
-        task.status = 'red-observed'; task.evidence.red = this.evidence(request.evidence!);
+        const obtained = this.obtainEvidence(request, settings, 'red', outcome);
+        if (obtained.evidence.exitCode === 0) this.invalidTransition(request.action, prior, obtained.observed);
+        task.status = 'red-observed'; task.evidence.red = bindEvidence(obtained.evidence, tree, false); observed = obtained.observed;
       } else if (request.action === 'record-green') {
-        if (!task.tdd_required || prior !== 'red-observed' || !request.evidence || request.evidence.exitCode !== 0) this.invalidTransition(request.action, prior);
-        task.status = 'green-observed'; task.evidence.green = this.evidence(request.evidence!);
+        const obtained = this.obtainEvidence(request, settings, 'green', outcome);
+        if (obtained.evidence.exitCode !== 0) this.invalidTransition(request.action, prior, obtained.observed);
+        task.status = 'green-observed'; task.evidence.green = bindEvidence(obtained.evidence, tree, false); observed = obtained.observed;
       } else if (request.action === 'complete') {
-        const expected = task.tdd_required ? 'green-observed' : 'in-progress';
-        if (prior !== expected || !request.evidence || request.evidence.exitCode !== 0) this.invalidTransition(request.action, prior);
         const artifacts = this.normalizeArtifacts(request.affectedArtifacts ?? []);
-        if (task.planned_artifacts.length > 0 && artifacts.length === 0) throw new GovernanceError('TaskTransitionInvalid', 'At least one observed artifact is required');
-        task.status = 'completed'; task.evidence.verification = this.evidence(request.evidence!); task.observed_artifacts = artifacts;
+        const obtained = this.obtainEvidence(request, settings, 'verification', outcome);
+        if (obtained.evidence.exitCode !== 0) this.invalidTransition(request.action, prior, obtained.observed);
+        task.status = 'completed'; task.evidence.verification = bindEvidence(obtained.evidence, tree, true); task.observed_artifacts = artifacts; observed = obtained.observed;
       } else {
         if (!['in-progress', 'red-observed', 'green-observed'].includes(prior) || !request.blocker?.trim()) this.invalidTransition(request.action, prior);
         if (request.blocker.length > 2_000) throw new GovernanceError('InvalidParams', 'Task blocker exceeds 2000 characters');
@@ -380,16 +568,157 @@ export class WorkflowEngineService {
       spec.updated_at = new Date().toISOString();
       await commitSpec(spec);
       const handoff = await this.publishHandoff(request.projectRoot, request.featureName);
-      return { featureName: request.featureName, taskNumber: request.taskNumber, taskState: task.status, revision: implementation.revision, nextAction: this.resolveNextAction(spec), handoff };
+      return {
+        featureName: request.featureName, taskNumber: request.taskNumber, taskState: task.status, revision: implementation.revision, nextAction: this.resolveNextAction(spec), handoff,
+        evidenceMode: settings.mode,
+        ...(observed ? { observed } : {}),
+        ...(settings.warnings.length > 0 ? { warnings: settings.warnings } : {}),
+      };
     });
   }
+
+  private async evidenceSettings(projectRoot: string): Promise<EvidenceSettings> {
+    return resolveEvidenceSettings(this.environment, await readProjectConfig(projectRoot, this.fileSystem));
+  }
+
+  /**
+   * In verified mode, GREEN must run the command RED ran, on a working tree that changed since RED.
+   * Each part is skipped when RED lacks the matching record (an argv or a bound tree).
+   */
+  private assertContinuity(task: SpecTask, request: RecordTaskProgressRequest, context: TransitionContext): void {
+    const red = task.evidence.red;
+    if (request.action !== 'record-green' || context.settings.mode !== 'verified' || !request.run || red?.source !== 'engine') return;
+    if (red.argv && !sameArgv(red.argv, request.run.argv)) {
+      throw new GovernanceError('EvidenceContinuityViolation', 'Run GREEN with the same run.argv that RED used. Record RED again first if the test command must change.', { reason: 'argv-mismatch', expectedArgv: [...red.argv] });
+    }
+    const before = red.workingTree;
+    const now = context.tree;
+    if (before?.status === 'bound' && now?.status === 'bound' && before.sha256 === now.sha256) {
+      throw new GovernanceError('EvidenceContinuityViolation', 'Change the implementation before recording GREEN. The working tree matches the tree RED observed.', { reason: 'unchanged-tree' });
+    }
+  }
+
+  /** A configured verify command is the only completion command in verified mode. */
+  private assertVerifyCommand(request: RecordTaskProgressRequest, settings: EvidenceSettings): void {
+    const verifyCommand = settings.verifyCommand;
+    if (request.action !== 'complete' || settings.mode !== 'verified' || !verifyCommand || !request.run) return;
+    if (!sameArgv(verifyCommand, request.run.argv)) {
+      throw new GovernanceError('VerifyCommandMismatch', 'Omit run, or pass the project verify command for completion. The configured command is in details.verifyCommand.', { verifyCommand: [...verifyCommand] });
+    }
+  }
+
+  /** An engine RED that failed at setup proves nothing about behavior, so it cannot unlock GREEN in verified mode; self-reported mode is the rollback. */
+  private assertRedNotSetup(red: ExecutionEvidence | undefined): void {
+    if (red?.source === 'engine' && red.redClassification === 'setup') {
+      throw new GovernanceError('RedSetupFailure', 'Fix the test setup so the test fails on an assertion. Record RED again before recording GREEN.');
+    }
+  }
+
+  /** A RED may be recorded again only over an engine observation that did not prove an assertion failure. */
+  private canRecordRed(red: ExecutionEvidence | undefined, prior: TaskStatus): boolean {
+    if (prior === 'in-progress') return true;
+    return prior === 'red-observed' && red?.source === 'engine' && red.redClassification !== 'assertion';
+  }
+
+  /** Runs the command with no lock but the evidence-run lock held; a timeout or spawn failure writes nothing. */
+  private async runEvidence(argv: readonly string[], projectRoot: string, settings: EvidenceSettings): Promise<ObservedEvidence> {
+    if (!this.evidenceRunner) throw new GovernanceError('EvidenceRunnerUnavailable', 'No evidence runner is wired into the workflow engine, so the server cannot run the command.');
+    const outcome = await this.evidenceRunner.run({ argv, projectRoot, settings, serverEnv: this.environment });
+    if (outcome.kind === 'timed-out') {
+      throw new GovernanceError('EvidenceRunTimedOut', `The evidence command did not finish within ${settings.timeoutMs} ms.`, {
+        observed: { outputExcerpt: outcome.outputExcerpt, durationMs: outcome.durationMs, truncated: outcome.truncated },
+      });
+    }
+    if (outcome.kind === 'spawn-failed') {
+      throw new GovernanceError('TaskTransitionInvalid', `The evidence command could not start (${outcome.reason}). Fix the program name or PATH, then submit the action again.`, {
+        observed: { spawnFailed: outcome.reason, outputExcerpt: outcome.outputExcerpt, durationMs: outcome.durationMs },
+      });
+    }
+    return outcome;
+  }
+
+  /** The observed run when one happened; otherwise caller evidence, accepted only in self-reported mode. */
+  private obtainEvidence(
+    request: RecordTaskProgressRequest,
+    settings: EvidenceSettings,
+    slot: 'red' | 'green' | 'verification',
+    outcome: ObservedEvidence | undefined,
+  ): { evidence: ExecutionEvidence; observed?: ObservedEvidenceResult } {
+    if (outcome) return { evidence: this.engineEvidence(outcome, slot), observed: this.observation(outcome, slot) };
+    if (settings.mode === 'verified') {
+      throw new GovernanceError('SelfReportedEvidenceRejected', 'Verified evidence mode is on. Pass the test command as run.argv; the server runs it and records the observed exit code.');
+    }
+    if (!request.evidence) throw new GovernanceError('TaskTransitionInvalid', 'Evidence is required for this action. Run the test through run.argv, or supply an evidence object in self-reported mode.');
+    return { evidence: this.evidence(request.evidence) };
+  }
+
+  private observation(outcome: ObservedEvidence, slot: 'red' | 'green' | 'verification'): ObservedEvidenceResult {
+    return {
+      exitCode: outcome.exitCode, outputSha256: outcome.outputSha256, outputExcerpt: outcome.outputExcerpt, durationMs: outcome.durationMs,
+      truncated: outcome.truncated, redactions: outcome.redactions,
+      ...(slot === 'red' ? { classification: outcome.redClassification.classification } : {}),
+    };
+  }
+
+  private engineEvidence(outcome: ObservedEvidence, slot: 'red' | 'green' | 'verification'): ExecutionEvidence {
+    return {
+      command: outcome.command.slice(0, 500),
+      exitCode: outcome.exitCode,
+      summary: outcome.outputExcerpt.trim().length === 0 ? '(no output)' : outcome.outputExcerpt.slice(0, 2_000),
+      observedAt: new Date().toISOString(),
+      source: 'engine',
+      argv: [...outcome.argv],
+      outputSha256: outcome.outputSha256,
+      durationMs: outcome.durationMs,
+      outputExcerpt: outcome.outputExcerpt,
+      truncated: outcome.truncated,
+      redactions: outcome.redactions,
+      ...(slot === 'red' ? { redClassification: outcome.redClassification.classification } : {}),
+    };
+  }
   async getFeatureStatus(request: FeatureRequest): Promise<DurableFeatureStatus> {
-    return this.withLockedFeature(
+    return this.featureStatus(request, true);
+  }
+
+  /** Drift needs git work outside the feature lock, so the list view skips it to keep its cost flat. */
+  private async featureStatus(request: FeatureRequest, withDrift: boolean): Promise<DurableFeatureStatus> {
+    const { status, anchor } = await this.withLockedFeature(
       request.projectRoot,
       request.featureName,
       false,
-      async ({ featureRoot, spec }) => this.buildStatus(request.featureName, featureRoot, spec),
+      async ({ projectRoot, featureRoot, spec }) => ({
+        status: await this.buildStatus(projectRoot, request.featureName, featureRoot, spec),
+        anchor: withDrift ? this.latestVerification(spec) : undefined,
+      }),
     );
+    return anchor ? { ...status, ...(await this.verificationDrift(path.resolve(request.projectRoot), anchor)) } : status;
+  }
+
+  /** The completed task whose verification was observed last, with its tree when one was bound. */
+  private latestVerification(spec: WorkflowSpecV5): { taskNumber: string; tree: TreeBinding | undefined } | undefined {
+    let latest: { taskNumber: string; tree: TreeBinding | undefined; observedAt: string } | undefined;
+    for (const [taskNumber, task] of Object.entries(spec.implementation?.tasks ?? {})) {
+      const verification = task.evidence.verification;
+      if (task.status !== 'completed' || !verification) continue;
+      if (!latest || verification.observedAt > latest.observedAt) latest = { taskNumber, tree: verification.workingTree, observedAt: verification.observedAt };
+    }
+    return latest && { taskNumber: latest.taskNumber, tree: latest.tree };
+  }
+
+  /** Compares the live tree with the latest verified one; never writes spec.json. */
+  private async verificationDrift(
+    projectRoot: string,
+    anchor: { taskNumber: string; tree: TreeBinding | undefined },
+  ): Promise<Pick<DurableFeatureStatus, 'verificationDrift' | 'verificationBinding'>> {
+    const verified = anchor.tree;
+    if (verified?.status !== 'bound' || !this.git) return { verificationBinding: 'unavailable' };
+    const { tree: current, changed } = await compareTree(this.git, projectRoot, verified, this.treeDeadlineMs);
+    if (current.status !== 'bound') return { verificationBinding: 'unavailable' };
+    if (current.sha256 === verified.sha256) return {};
+    const drift: VerificationDrift = changed.status === 'ok'
+      ? { taskNumber: anchor.taskNumber, changedPaths: changed.paths.slice(0, MAX_DRIFT_PATHS), pathsTruncated: changed.paths.length > MAX_DRIFT_PATHS }
+      : { taskNumber: anchor.taskNumber, changedPaths: [], pathsTruncated: false, pathsUnavailable: true };
+    return { verificationDrift: drift };
   }
 
   async loadFeatureContext(request: ContextLoadRequest): Promise<ContextLoadResult> {
@@ -418,10 +747,67 @@ export class WorkflowEngineService {
       }
       const candidate = path.join(root, name);
       if ((await this.fileSystem.stat(candidate)).isDirectory()) {
-        statuses.push(await this.getFeatureStatus({ projectRoot: request.projectRoot, featureName: name }));
+        statuses.push(await this.featureStatus({ projectRoot: request.projectRoot, featureName: name }, false));
       }
     }
     return statuses;
+  }
+
+  /**
+   * Read-only view for advisory checks. Never commits state, publishes a handoff, or creates
+   * files for an unknown feature (the lock helper would create the feature directory).
+   */
+  async readAdvisorySnapshot(request: FeatureRequest & { readonly phase: ApprovablePhase }): Promise<AdvisorySnapshot> {
+    validateFeatureName(request.featureName);
+    if (!this.fileSystem) throw new GovernanceError('StateInvariantViolation', 'FileSystemPort is required');
+    const specPath = path.join(path.resolve(request.projectRoot), '.spec', 'specs', request.featureName, 'spec.json');
+    if (!(await this.fileSystem.exists(specPath))) {
+      throw new GovernanceError('StateInvariantViolation', `Feature metadata not found: ${request.featureName}`);
+    }
+    return this.withLockedFeature(request.projectRoot, request.featureName, false, async ({ featureRoot, spec }) => {
+      const artifact = (name: string): Promise<string | null> => this.readOptional(path.join(featureRoot, `${name}.md`));
+      const record = spec.approvals[request.phase];
+      const content = await artifact(request.phase);
+      const requirementsContent = request.phase === 'requirements' ? null : await artifact('requirements');
+      const designContent = request.phase === 'tasks' ? await artifact('design') : null;
+      const tasksContent = spec.implementation ? (request.phase === 'tasks' ? content : await artifact('tasks')) : null;
+      const criteria = taskAcceptanceCriteria(tasksContent ?? '');
+      return {
+        featureName: request.featureName,
+        description: spec.description,
+        phase: request.phase,
+        revision: record.revision,
+        recordedSha256: record.artifactSha256,
+        observedSha256: content === null ? undefined : sha256(content),
+        validationStatus: record.validation.status,
+        content: content ?? '',
+        requirementsContent: requirementsContent ?? undefined,
+        designContent: designContent ?? undefined,
+        implementation: spec.implementation && {
+          revision: spec.implementation.revision,
+          tasks: Object.fromEntries(Object.entries(spec.implementation.tasks).map(([id, task]) => [
+            id,
+            {
+              status: task.status,
+              tddRequired: task.tdd_required,
+              acceptanceCriteria: criteria[id] ?? '',
+              ...(task.evidence.red ? { red: this.advisoryRed(task.evidence.red) } : {}),
+            },
+          ])),
+        },
+      };
+    });
+  }
+
+  private advisoryRed(red: ExecutionEvidence): AdvisoryRedEntry {
+    return {
+      source: red.source ?? 'caller',
+      command: red.command,
+      exitCode: red.exitCode,
+      ...(red.outputExcerpt !== undefined ? { outputExcerpt: red.outputExcerpt } : {}),
+      ...(red.outputSha256 !== undefined ? { outputSha256: red.outputSha256 } : {}),
+      ...(red.redClassification !== undefined ? { redClassification: red.redClassification } : {}),
+    };
   }
 
   async loadProject(request: FeatureRequest): Promise<Project> {
@@ -435,6 +821,19 @@ export class WorkflowEngineService {
       const design = await this.requireArtifact(featureRoot, 'design');
       return this.validator.validateDesign(design, requirements);
     });
+  }
+
+  /** Serializes task actions on one feature, including the evidence command, without holding the feature lock. */
+  private async withEvidenceRunLock<T>(projectRoot: string, featureName: string, action: () => Promise<T>): Promise<T> {
+    if (!this.fileSystem) throw new GovernanceError('StateInvariantViolation', 'FileSystemPort is required');
+    const resolver = new SpecPathResolver(this.fileSystem);
+    const resolved = await resolver.resolve(projectRoot, featureName);
+    if (!(await this.fileSystem.exists(resolved.featureRoot))) {
+      throw new GovernanceError('StateInvariantViolation', `Feature metadata not found: ${featureName}`);
+    }
+    const lockPath = path.join(resolved.featureRoot, EVIDENCE_RUN_LOCK);
+    await resolver.assertContained(resolved.featureRoot, lockPath);
+    return withFilesystemLock(lockPath, () => action());
   }
 
   private async withLockedFeature<T>(
@@ -454,6 +853,10 @@ export class WorkflowEngineService {
     if (!this.fileSystem) throw new GovernanceError('StateInvariantViolation', 'FileSystemPort is required');
     const resolver = new SpecPathResolver(this.fileSystem);
     const resolved = await resolver.resolve(projectRoot, featureName);
+    // The lock helper creates its parent directory; never let it materialize a missing feature.
+    if (!(await this.fileSystem.exists(resolved.featureRoot))) {
+      throw new GovernanceError('StateInvariantViolation', `Feature metadata not found: ${featureName}`);
+    }
     const lockPath = path.join(resolved.featureRoot, '.workflow.lock');
     await resolver.assertContained(resolved.featureRoot, lockPath);
     return withFilesystemLock(lockPath, async (lease) => {
@@ -502,20 +905,20 @@ export class WorkflowEngineService {
         || (raw.schema_version as number) < 1
         || (raw.schema_version as number) > 4)
     ) {
-      throw new GovernanceError('LegacyStateConflict', `Unsupported workflow schema: ${String(raw.schema_version)}`);
+      throw new GovernanceError('LegacyStateConflict', `Unsupported workflow schema: ${String(raw.schema_version)}. Restore a supported workflow state file.`);
     }
     const accepted = new Set(['init', 'requirements-generated', 'requirements-approved', 'design-generated', 'design-approved', 'tasks-generated', 'tasks-approved', 'implementation-ready', 'implementation', 'completed', 'implementation-completed']);
     const legacyPhase = typeof raw.phase === 'string' ? raw.phase : 'init';
-    if (!accepted.has(legacyPhase)) throw new GovernanceError('LegacyStateConflict', `Unknown legacy phase: ${legacyPhase}`);
+    if (!accepted.has(legacyPhase)) throw new GovernanceError('LegacyStateConflict', `Unknown legacy phase: ${legacyPhase}. Correct the phase in the workflow state file.`);
     const legacyApprovals = raw.approvals && typeof raw.approvals === 'object' ? raw.approvals as Record<string, unknown> : {};
     const approvals = {} as Record<ApprovablePhase, PhaseRecord>;
     for (const phase of PHASES) {
       const value = legacyApprovals[phase] && typeof legacyApprovals[phase] === 'object' ? legacyApprovals[phase] as Record<string, unknown> : {};
       const generated = value.generated === true;
       const approved = value.approved === true;
-      if (approved && !generated) throw new GovernanceError('LegacyStateConflict', `${phase} is approved but not generated`);
+      if (approved && !generated) throw new GovernanceError('LegacyStateConflict', `${phase} is approved but not generated. Correct the approval records in the workflow state file.`);
       const artifact = this.readOptionalSync(path.join(featureRoot, `${phase}.md`));
-      if (generated && artifact === null) throw new GovernanceError('LegacyStateConflict', `Generated ${phase} artifact is missing`);
+      if (generated && artifact === null) throw new GovernanceError('LegacyStateConflict', `Generated ${phase} artifact is missing. Restore the artifact file or correct the workflow state file.`);
       approvals[phase] = {
         generated,
         approved,
@@ -551,14 +954,14 @@ export class WorkflowEngineService {
     const reviewed = choice === true && testRaw?.reviewed === true;
     const completedRank = legacyPhase === 'completed' || legacyPhase === 'implementation-completed';
     const implementationRank = ['implementation-ready', 'implementation', 'completed', 'implementation-completed'].includes(legacyPhase);
-    if (implementationRank && (!approvals.tasks.approved || (choice === true && !reviewed))) throw new GovernanceError('LegacyStateConflict', 'Legacy implementation rank does not satisfy tasks governance');
+    if (implementationRank && (!approvals.tasks.approved || (choice === true && !reviewed))) throw new GovernanceError('LegacyStateConflict', 'Legacy implementation rank does not satisfy tasks governance. Approve and review the tasks phase first.');
     const description = typeof raw.description === 'string' ? raw.description : '';
     const language = typeof raw.language === 'string' ? raw.language : 'en';
     if (description.length > 20_000) {
-      throw new GovernanceError('LegacyStateConflict', 'Legacy description exceeds the schema-v5 limit');
+      throw new GovernanceError('LegacyStateConflict', 'Legacy description exceeds the schema-v5 limit. Shorten the description in the workflow state file.');
     }
     if (!['en', 'ja', 'zh-TW'].includes(language)) {
-      throw new GovernanceError('LegacyStateConflict', `Unsupported legacy language: ${language}`);
+      throw new GovernanceError('LegacyStateConflict', `Unsupported legacy language: ${language}. Use a supported language in the workflow state file.`);
     }
     const updatedAt = typeof raw.updated_at === 'string'
       ? raw.updated_at
@@ -579,14 +982,14 @@ export class WorkflowEngineService {
     };
     if (implementationRank) {
       const tasks = this.parseLegacyTasks(this.readOptionalSync(path.join(featureRoot, 'tasks.md')) ?? '');
-      if (tasks.length === 0) throw new GovernanceError('LegacyTaskConflict', 'Legacy tasks contain no leaves');
+      if (tasks.length === 0) throw new GovernanceError('LegacyTaskConflict', 'Legacy tasks contain no leaves. Add at least one executable task to the tasks artifact.');
       spec.implementation = { revision: 1, tasks_revision: approvals.tasks.revision, legacy_imported: true, tasks: Object.fromEntries(tasks.map((task) => [task.id, { title: task.title, tdd_required: task.tddRequired, dependencies: [], status: task.completed ? 'completed' : 'pending', evidence: {}, planned_artifacts: [], observed_artifacts: [] }])) };
-      if (completedRank && !this.allComplete(spec.implementation)) throw new GovernanceError('LegacyStateConflict', 'Completed legacy phase has unchecked tasks');
+      if (completedRank && !this.allComplete(spec.implementation)) throw new GovernanceError('LegacyStateConflict', 'Completed legacy phase has unchecked tasks. Complete the unchecked tasks or correct the legacy phase.');
     }
     return spec;
   }
 
-  private async buildStatus(featureName: string, featureRoot: string, spec: WorkflowSpecV5): Promise<DurableFeatureStatus> {
+  private async buildStatus(projectRoot: string, featureName: string, featureRoot: string, spec: WorkflowSpecV5): Promise<DurableFeatureStatus> {
     const phases = {} as DurableFeatureStatus['phases'];
     const blockers: string[] = [];
     const driftedPhases = new Set<ApprovablePhase>();
@@ -600,8 +1003,30 @@ export class WorkflowEngineService {
       if (record.approved && drift) blockers.push(`${phase} artifact drift`);
     }
     const cp = spec.checkpoints.test_cases;
-    const implementation = spec.implementation ? { revision: spec.implementation.revision, ...this.implementationCounts(spec.implementation) } : undefined;
-    return { featureName, phase: spec.phase, currentPhase: spec.phase, nextAction: this.resolveNextAction(spec, driftedPhases), blockers, phases, checkpoint: { required: cp.required, reviewed: cp.reviewed, reviewedRevision: cp.reviewed_revision, reviewedArtifactSha256: cp.reviewed_artifact_sha256 }, implementation };
+    const implementation = spec.implementation
+      ? { revision: spec.implementation.revision, ...this.implementationCounts(spec.implementation), tasks: this.taskEvidenceStatuses(spec.implementation) }
+      : undefined;
+    const settings = await this.evidenceSettings(projectRoot);
+    return {
+      featureName, phase: spec.phase, currentPhase: spec.phase, nextAction: this.resolveNextAction(spec, driftedPhases), blockers, phases,
+      checkpoint: { required: cp.required, reviewed: cp.reviewed, reviewedRevision: cp.reviewed_revision, reviewedArtifactSha256: cp.reviewed_artifact_sha256 },
+      implementation, evidenceMode: settings.mode,
+      ...(settings.verifyCommand ? { verifyCommand: [...settings.verifyCommand] } : {}),
+    };
+  }
+
+  private taskEvidenceStatuses(implementation: NonNullable<WorkflowSpecV5['implementation']>): Record<string, TaskEvidenceStatus> {
+    return Object.fromEntries(Object.entries(implementation.tasks).map(([id, task]) => {
+      const evidence: Record<string, EvidenceSource> = {};
+      for (const slot of ['red', 'green', 'verification'] as const) {
+        const entry = task.evidence[slot];
+        if (entry) evidence[slot] = entry.source ?? 'caller';
+      }
+      const classification = task.evidence.red?.redClassification;
+      const latest = task.evidence.verification?.workingTree ?? task.evidence.green?.workingTree ?? task.evidence.red?.workingTree ?? task.start_tree;
+      const binding: TreeBindingStatus = latest?.status === 'bound' ? 'bound' : 'unbound';
+      return [id, { status: task.status, evidence, ...(classification ? { redClassification: classification } : {}), binding }];
+    }));
   }
 
   private resolveNextAction(
@@ -656,7 +1081,7 @@ export class WorkflowEngineService {
       if (observedArtifactSha256 !== record.artifactSha256) {
         throw new GovernanceError(
           'ArtifactDrift',
-          `Approved ${phase}.md differs from revision ${record.revision}`,
+          `Approved ${phase}.md differs from revision ${record.revision}. Inspect the changed artifact, then revise it in its phase Skill.`,
           { phase, observedArtifactSha256 },
         );
       }
@@ -682,7 +1107,7 @@ export class WorkflowEngineService {
       nextArtifact,
     ];
     if (endpoints.some((value) => Buffer.byteLength(value, 'utf8') > JOURNAL_LIMIT)) {
-      throw new GovernanceError('RecoveryConflict', 'Submission endpoint exceeds the journal size limit');
+      throw new GovernanceError('RecoveryConflict', 'Submission endpoint exceeds the journal size limit. Shorten the artifact and submit again.');
     }
     const journal: SubmissionJournal = {
       schema_version: 1,
@@ -705,7 +1130,7 @@ export class WorkflowEngineService {
       } catch (rollbackError) {
         throw new GovernanceError(
           'RecoveryConflict',
-          'Submission failed and CAS rollback could not safely restore prior bytes',
+          'Submission failed and CAS rollback could not safely restore prior bytes. Inspect the spec files before retrying.',
           { cause: errorSummary(error), rollback: errorSummary(rollbackError) },
         );
       }
@@ -719,7 +1144,7 @@ export class WorkflowEngineService {
     if (await this.fileSystem.exists(journalPath)) {
       const journalStats = await stat(journalPath);
       if (!journalStats.isFile() || journalStats.size > JOURNAL_FILE_LIMIT) {
-        throw new GovernanceError('RecoveryConflict', 'Submission journal exceeds its raw size limit');
+        throw new GovernanceError('RecoveryConflict', 'Submission journal exceeds its raw size limit. Inspect the journal and spec files, then restore a known state.');
       }
     }
     const raw = await this.readOptional(journalPath);
@@ -728,10 +1153,10 @@ export class WorkflowEngineService {
     try {
       journal = JSON.parse(raw) as SubmissionJournal;
     } catch {
-      throw new GovernanceError('RecoveryConflict', 'Submission journal is malformed');
+      throw new GovernanceError('RecoveryConflict', 'Submission journal is malformed. Inspect the journal and spec files, then restore a known state.');
     }
     if (journal.schema_version !== 1) {
-      throw new GovernanceError('RecoveryConflict', 'Submission journal schema is unsupported');
+      throw new GovernanceError('RecoveryConflict', 'Submission journal schema is unsupported. Inspect the journal and spec files, then restore a known state.');
     }
     const priorSpec = decode(journal.spec?.prior);
     const nextSpec = decode(journal.spec?.next);
@@ -744,10 +1169,10 @@ export class WorkflowEngineService {
     const currentArtifact = await this.readOptional(artifactPath);
     const convergeNext = currentSpec === nextSpec;
     if (currentSpec !== priorSpec && !convergeNext) {
-      throw new GovernanceError('RecoveryConflict', 'Current spec bytes match neither journal endpoint');
+      throw new GovernanceError('RecoveryConflict', 'Current spec bytes match neither journal endpoint. Inspect the spec file and restore a known state.');
     }
     if (currentArtifact !== priorArtifact && currentArtifact !== nextArtifact) {
-      throw new GovernanceError('RecoveryConflict', 'Current artifact bytes match neither journal endpoint');
+      throw new GovernanceError('RecoveryConflict', 'Current artifact bytes match neither journal endpoint. Inspect the artifact and restore a known state.');
     }
     await this.assertJournalValidation(featureRoot, journalPhase, nextSpec, nextArtifact);
     await this.replaceCas(artifactPath, currentArtifact, convergeNext ? nextArtifact : priorArtifact, assertHeld);
@@ -768,12 +1193,12 @@ export class WorkflowEngineService {
         await assertHeld();
         return;
       }
-      throw new GovernanceError('RecoveryConflict', `Concurrent byte change at ${path.basename(filePath)}`);
+      throw new GovernanceError('RecoveryConflict', `Concurrent byte change at ${path.basename(filePath)}. Retry after the other writer finishes.`);
     }
     if (desired === null) {
       if (current !== null) await unlink(filePath);
       if (await this.readOptional(filePath) !== null) {
-        throw new GovernanceError('RecoveryConflict', `Delete verification failed for ${path.basename(filePath)}`);
+        throw new GovernanceError('RecoveryConflict', `Delete verification failed for ${path.basename(filePath)}. Inspect the file and retry.`);
       }
     } else {
       await this.requireAtomicFileSystem().writeFileAtomic(filePath, desired);
@@ -803,7 +1228,7 @@ export class WorkflowEngineService {
       if (heading) {
         const id = heading[1];
         if (headings.has(id)) {
-          throw new GovernanceError('LegacyTaskConflict', `Duplicate legacy task ${id}`);
+          throw new GovernanceError('LegacyTaskConflict', `Duplicate legacy task ${id}. Rename one task so each identifier is unique.`);
         }
         const body: string[] = [];
         for (let cursor = index + 1; cursor < lines.length && !headingPattern.test(lines[cursor]); cursor += 1) {
@@ -831,12 +1256,12 @@ export class WorkflowEngineService {
 
     const ids = new Set([...headings.keys(), ...checklist.keys()]);
     if (ids.size > 5_000) {
-      throw new GovernanceError('LegacyTaskConflict', 'Legacy tasks contain too many task identifiers');
+      throw new GovernanceError('LegacyTaskConflict', 'Legacy tasks contain too many task identifiers. Split the work into a smaller tasks artifact.');
     }
     for (const id of ids) {
       const title = headings.get(id)?.title ?? checklist.get(id)?.title ?? id;
       if (id.length > 50 || title.trim().length === 0 || title.length > 500) {
-        throw new GovernanceError('LegacyTaskConflict', `Legacy task ${id.slice(0, 50)} exceeds schema-v5 field limits`);
+        throw new GovernanceError('LegacyTaskConflict', `Legacy task ${id.slice(0, 50)} exceeds schema-v5 field limits. Shorten its fields in the tasks artifact.`);
       }
     }
     const parents = new Set<string>();
@@ -849,7 +1274,7 @@ export class WorkflowEngineService {
     }
     const leaves = [...ids].filter((id) => !parents.has(id));
     if (leaves.length > 1_000) {
-      throw new GovernanceError('LegacyTaskConflict', 'Legacy tasks contain more than 1000 executable leaves');
+      throw new GovernanceError('LegacyTaskConflict', 'Legacy tasks contain more than 1000 executable leaves. Merge tasks to stay within 1000 leaves.');
     }
     return leaves.map((id) => {
       const heading = headings.get(id);
@@ -899,14 +1324,14 @@ export class WorkflowEngineService {
   }
 
   private assertPriorApproved(phase: ApprovablePhase, approvals: Record<ApprovablePhase, PhaseRecord>): void {
-    for (const prior of PHASES.slice(0, PHASES.indexOf(phase))) if (!approvals[prior].approved) throw new GovernanceError('PhaseNotApproved', `${prior} is not approved`);
+    for (const prior of PHASES.slice(0, PHASES.indexOf(phase))) if (!approvals[prior].approved) throw new GovernanceError('PhaseNotApproved', `${prior} is not approved. Approve the ${prior} phase first.`);
   }
   private assertLegacyOrdering(approvals: Record<ApprovablePhase, PhaseRecord>): void {
     for (const [index, phase] of PHASES.entries()) {
       if (!approvals[phase].generated && !approvals[phase].approved) continue;
       for (const prior of PHASES.slice(0, index)) {
         if (!approvals[prior].approved) {
-          throw new GovernanceError('LegacyStateConflict', `${phase} exists before ${prior} approval`);
+          throw new GovernanceError('LegacyStateConflict', `${phase} exists before ${prior} approval. Approve ${prior} first, or move the ${phase} artifact out of the feature folder.`);
         }
       }
     }
@@ -931,15 +1356,15 @@ export class WorkflowEngineService {
                 ? 'requirements-generated'
                 : 'init';
     if (!implementationRank && legacyPhase !== expected) {
-      throw new GovernanceError('LegacyStateConflict', `Legacy phase ${legacyPhase} disagrees with approval records (${expected})`);
+      throw new GovernanceError('LegacyStateConflict', `Legacy phase ${legacyPhase} disagrees with approval records (${expected}). Correct the phase in the workflow state file.`);
     }
     if (typeof raw.ready_for_implementation === 'boolean' && raw.ready_for_implementation !== implementationRank) {
-      throw new GovernanceError('LegacyStateConflict', 'ready_for_implementation disagrees with legacy phase rank');
+      throw new GovernanceError('LegacyStateConflict', 'ready_for_implementation disagrees with legacy phase rank. Correct the flag in the workflow state file.');
     }
     if (typeof raw.implementation_completed === 'boolean') {
       const completedRank = legacyPhase === 'completed' || legacyPhase === 'implementation-completed';
       if (raw.implementation_completed !== completedRank) {
-        throw new GovernanceError('LegacyStateConflict', 'implementation_completed disagrees with legacy phase rank');
+        throw new GovernanceError('LegacyStateConflict', 'implementation_completed disagrees with legacy phase rank. Correct the flag in the workflow state file.');
       }
     }
   }
@@ -947,7 +1372,12 @@ export class WorkflowEngineService {
   private legacyPhaseValue(value: string): WorkflowPhase { if (value.startsWith('tasks')) return WorkflowPhase.TASKS; if (value.startsWith('design')) return WorkflowPhase.DESIGN; if (value.startsWith('requirements')) return WorkflowPhase.REQUIREMENTS; return WorkflowPhase.INIT; }
   private implementationCounts(value: NonNullable<WorkflowSpecV5['implementation']>) { const tasks = Object.values(value.tasks); return { completed: tasks.filter((t) => t.status === 'completed').length, total: tasks.length, active: tasks.filter((t) => ['in-progress', 'red-observed', 'green-observed'].includes(t.status)).length, blocked: tasks.filter((t) => t.status === 'blocked').length }; }
   private allComplete(value: NonNullable<WorkflowSpecV5['implementation']>): boolean { const tasks = Object.values(value.tasks); return tasks.length > 0 && tasks.every((task) => task.status === 'completed'); }
-  private invalidTransition(action: string, status: TaskStatus): never { throw new GovernanceError('TaskTransitionInvalid', `Cannot ${action} from ${status}`); }
+  private invalidTransition(action: string, status: TaskStatus, observed?: ObservedEvidenceResult): never {
+    if (observed) {
+      throw new GovernanceError('TaskTransitionInvalid', `Cannot ${action} from ${status}: the command exited with code ${observed.exitCode}, which does not satisfy this action. Read the observed output before continuing.`, { observed });
+    }
+    throw new GovernanceError('TaskTransitionInvalid', `Cannot ${action} from ${status}. Select a task action valid for its current status.`);
+  }
   private evidence(value: { command: string; exitCode: number; summary: string }): ExecutionEvidence {
     if (
       typeof value.command !== 'string'
@@ -960,7 +1390,7 @@ export class WorkflowEngineService {
     ) {
       throw new GovernanceError('InvalidParams', 'Execution evidence is invalid');
     }
-    return { ...value, observedAt: new Date().toISOString() };
+    return { ...value, observedAt: new Date().toISOString(), source: 'caller' };
   }
   private normalizeArtifacts(values: string[]): string[] { const output = [...new Set(values.map((value) => value.trim()).filter(Boolean))]; for (const value of output) if (!this.isProjectRelativePath(value)) throw new GovernanceError('InvalidParams', `Invalid affected artifact path: ${value}`); return output; }
   private requireAtomicFileSystem(): FileSystemPort & { writeFileAtomic(filePath: string, content: string): Promise<void> } { if (!this.fileSystem?.writeFileAtomic) throw new GovernanceError('StateInvariantViolation', 'Atomic filesystem writes are required'); return this.fileSystem as FileSystemPort & { writeFileAtomic(filePath: string, content: string): Promise<void> }; }
@@ -1148,6 +1578,7 @@ export class WorkflowEngineService {
         evidence,
         planned_artifacts: plannedArtifacts,
         observed_artifacts: observedArtifacts,
+        ...(task.start_tree === undefined ? {} : { start_tree: parseTreeBinding(task.start_tree, `${taskNumber}.start_tree`) }),
       };
     }
     return {
@@ -1160,24 +1591,23 @@ export class WorkflowEngineService {
 
   private normalizeV5Evidence(value: unknown, reference: string): ExecutionEvidence {
     const evidence = this.requireSpecRecord(value, reference);
-    if (
-      typeof evidence.command !== 'string'
-      || evidence.command.length === 0
-      || evidence.command.length > 500
-      || !Number.isInteger(evidence.exit_code)
-      || typeof evidence.summary !== 'string'
-      || evidence.summary.length === 0
-      || evidence.summary.length > 2_000
-      || typeof evidence.observed_at !== 'string'
-    ) {
-      throw new GovernanceError('StateInvariantViolation', `${reference} is invalid`);
-    }
-    return {
+    const normalized = {
       command: evidence.command,
-      exitCode: evidence.exit_code as number,
+      exitCode: evidence.exit_code,
       summary: evidence.summary,
       observedAt: evidence.observed_at,
-    };
+      source: evidence.source,
+      argv: evidence.argv,
+      outputSha256: evidence.output_sha256,
+      durationMs: evidence.duration_ms,
+      outputExcerpt: evidence.output_excerpt,
+      truncated: evidence.truncated,
+      redactions: evidence.redactions,
+      redClassification: evidence.red_classification,
+      workingTree: evidence.working_tree === undefined ? undefined : parseTreeBinding(evidence.working_tree, `${reference}.working_tree`),
+    } as unknown as ExecutionEvidence;
+    this.assertExecutionEvidence(normalized, reference);
+    return Object.fromEntries(Object.entries(normalized).filter(([, field]) => field !== undefined)) as unknown as ExecutionEvidence;
   }
 
   private requireSpecRecord(value: unknown, reference: string): Record<string, unknown> {
@@ -1341,7 +1771,9 @@ export class WorkflowEngineService {
       this.assertPersistedArtifactPaths(task.observed_artifacts, `${taskNumber}.observed_artifacts`);
       for (const [evidenceType, evidence] of Object.entries(task.evidence)) {
         this.assertExecutionEvidence(evidence, `${taskNumber}.evidence.${evidenceType}`);
+        if (evidence.workingTree) assertTreeBinding(evidence.workingTree, `${taskNumber}.evidence.${evidenceType}.working_tree`);
       }
+      if (task.start_tree) assertTreeBinding(task.start_tree, `${taskNumber}.start_tree`);
       if (task.status === 'blocked') {
         if (
           !task.blocker
@@ -1435,9 +1867,45 @@ export class WorkflowEngineService {
       || value.summary.trim().length === 0
       || value.summary.length > 2_000
       || typeof value.observedAt !== 'string'
+      || !this.evidenceExtensionsAreValid(value)
     ) {
       throw new GovernanceError('StateInvariantViolation', `${reference} is invalid`);
     }
+  }
+
+  /** Optional fields are checked whenever present; an engine entry must carry argv, hash, and duration. */
+  private evidenceExtensionsAreValid(value: ExecutionEvidence): boolean {
+    const engine = value.source === 'engine';
+    const checks: Array<[required: boolean, field: unknown, valid: (field: unknown) => boolean]> = [
+      [false, value.source, (field) => field === 'engine' || field === 'caller'],
+      [engine, value.argv, (field) => Array.isArray(field) && field.length > 0 && field.every((element) => typeof element === 'string' && element.length > 0)],
+      [engine, value.outputSha256, (field) => typeof field === 'string' && /^[a-f0-9]{64}$/.test(field)],
+      [engine, value.durationMs, isNonNegativeInteger],
+      [false, value.outputExcerpt, (field) => typeof field === 'string' && field.length <= 8_192],
+      [false, value.truncated, (field) => typeof field === 'boolean'],
+      [false, value.redactions, isNonNegativeInteger],
+      [false, value.redClassification, (field) => ['setup', 'assertion', 'ambiguous'].includes(String(field))],
+    ];
+    return checks.every(([required, field, valid]) => (field === undefined ? !required : valid(field)));
+  }
+
+  private persistedEvidence(value: ExecutionEvidence): Record<string, unknown> {
+    const optional = <T>(key: string, field: T | undefined): Record<string, T> => (field === undefined ? {} : { [key]: field });
+    return {
+      command: value.command,
+      exit_code: value.exitCode,
+      summary: value.summary,
+      observed_at: value.observedAt,
+      ...optional('source', value.source),
+      ...optional('argv', value.argv ? [...value.argv] : undefined),
+      ...optional('output_sha256', value.outputSha256),
+      ...optional('duration_ms', value.durationMs),
+      ...optional('output_excerpt', value.outputExcerpt),
+      ...optional('truncated', value.truncated),
+      ...optional('redactions', value.redactions),
+      ...optional('red_classification', value.redClassification),
+      ...optional('working_tree', value.workingTree ? serializeTreeBinding(value.workingTree) : undefined),
+    };
   }
 
   private specBytes(spec: WorkflowSpecV5): string {
@@ -1461,15 +1929,11 @@ export class WorkflowEngineService {
     const implementation = persisted.implementation as WorkflowSpecV5['implementation'] | undefined;
     if (implementation) {
       for (const task of Object.values(implementation.tasks)) {
+        if (task.start_tree) task.start_tree = serializeTreeBinding(task.start_tree) as unknown as TreeBinding;
         for (const key of ['red', 'green', 'verification'] as const) {
           const value = task.evidence[key];
           if (!value) continue;
-          task.evidence[key] = {
-            command: value.command,
-            exit_code: value.exitCode,
-            summary: value.summary,
-            observed_at: value.observedAt,
-          } as unknown as ExecutionEvidence;
+          task.evidence[key] = this.persistedEvidence(value) as unknown as ExecutionEvidence;
         }
       }
     }
@@ -1508,6 +1972,7 @@ export class WorkflowEngineService {
       'spec.json',
       '.phase-submit.json',
       '.workflow.lock',
+      EVIDENCE_RUN_LOCK,
       ...PHASES.map((phase) => `${phase}.md`),
     ].map((name) => resolver.assertContained(featureRoot, path.join(featureRoot, name))));
   }
@@ -1523,7 +1988,7 @@ export class WorkflowEngineService {
     const priorRaw = this.parseSpecBytes(priorBytes);
     const nextRaw = this.parseSpecBytes(nextBytes);
     if (priorRaw.schema_version !== 5 || nextRaw.schema_version !== 5) {
-      throw new GovernanceError('RecoveryConflict', 'Submission journal endpoints must use schema-v5');
+      throw new GovernanceError('RecoveryConflict', 'Submission journal endpoints must use schema-v5. Inspect the journal and spec files, then restore a known state.');
     }
     let prior: WorkflowSpecV5;
     let next: WorkflowSpecV5;
@@ -1533,7 +1998,7 @@ export class WorkflowEngineService {
     } catch (error) {
       throw new GovernanceError(
         'RecoveryConflict',
-        'Submission journal contains invalid workflow state',
+        'Submission journal contains invalid workflow state. Inspect the journal and spec files, then restore a known state.',
         { cause: errorSummary(error) },
       );
     }
@@ -1547,7 +2012,7 @@ export class WorkflowEngineService {
         phase !== changed[0]
         && next.approvals[phase].revision !== prior.approvals[phase].revision)
     ) {
-      throw new GovernanceError('RecoveryConflict', 'Submission journal does not describe one phase revision');
+      throw new GovernanceError('RecoveryConflict', 'Submission journal does not describe one phase revision. Inspect the journal and spec files, then restore a known state.');
     }
     const changedPhase = changed[0];
     const priorRecord = prior.approvals[changedPhase];
@@ -1590,7 +2055,7 @@ export class WorkflowEngineService {
       || !submissionRecordValid
       || !workflowMetadataValid
     ) {
-      throw new GovernanceError('RecoveryConflict', 'Submission journal does not describe a valid phase submission');
+      throw new GovernanceError('RecoveryConflict', 'Submission journal does not describe a valid phase submission. Inspect the journal and spec files, then restore a known state.');
     }
     return changedPhase;
   }
@@ -1614,7 +2079,7 @@ export class WorkflowEngineService {
     } catch (error) {
       throw new GovernanceError(
         'RecoveryConflict',
-        'Submission journal validation cannot be reproduced',
+        'Submission journal validation cannot be reproduced. Inspect the artifact, then submit the phase again.',
         { cause: errorSummary(error) },
       );
     }
@@ -1672,5 +2137,5 @@ export class WorkflowEngineService {
 
 function sha256(content: string): string { return createHash('sha256').update(content).digest('hex'); }
 function encode(content: string): JournalBytes { return { base64: Buffer.from(content).toString('base64'), sha256: sha256(content) }; }
-function decode(value: JournalBytes | undefined): string { if (!value || typeof value.base64 !== 'string' || typeof value.sha256 !== 'string') throw new GovernanceError('RecoveryConflict', 'Journal byte record is malformed'); const bytes = Buffer.from(value.base64, 'base64'); if (bytes.length > JOURNAL_LIMIT) throw new GovernanceError('RecoveryConflict', 'Journal byte record exceeds size limit'); const content = bytes.toString('utf8'); if (sha256(content) !== value.sha256 || Buffer.from(content).toString('base64') !== value.base64) throw new GovernanceError('RecoveryConflict', 'Journal byte hash or encoding is invalid'); return content; }
+function decode(value: JournalBytes | undefined): string { if (!value || typeof value.base64 !== 'string' || typeof value.sha256 !== 'string') throw new GovernanceError('RecoveryConflict', 'Journal byte record is malformed. Inspect the journal and spec files, then restore a known state.'); const bytes = Buffer.from(value.base64, 'base64'); if (bytes.length > JOURNAL_LIMIT) throw new GovernanceError('RecoveryConflict', 'Journal byte record exceeds size limit. Inspect the journal and spec files, then restore a known state.'); const content = bytes.toString('utf8'); if (sha256(content) !== value.sha256 || Buffer.from(content).toString('base64') !== value.base64) throw new GovernanceError('RecoveryConflict', 'Journal byte hash or encoding is invalid. Inspect the journal and spec files, then restore a known state.'); return content; }
 function errorSummary(error: unknown): string { return String(error).slice(0, 2_000); }

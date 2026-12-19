@@ -7,6 +7,150 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [6.1.0] - 2026-11-24
+
+### Added
+- GREEN is rejected with `RedSetupFailure` while the latest RED is classified `setup`.
+- Evidence is bound to a content fingerprint of the git working tree: `start` stores `start_tree`, and each evidence entry stores `working_tree`. `sdd-status` reports `binding` per task.
+- GREEN must run the same `argv` as RED on a changed tree, or it is rejected with `EvidenceContinuityViolation` (`argv-mismatch` or `unchanged-tree`).
+- Completion artifacts must be paths that changed since the task started, or their parent directories; others are rejected with `ObservedArtifactMismatch`, listing up to 20 paths, before the verify command runs.
+- `sdd-status` for one feature reports `verificationDrift` (task number and up to 50 changed paths) after the latest verified completion, or `verificationBinding: "unavailable"`. It never writes `spec.json`. `sdd-commit` shows drift and labels the commit content unverified.
+- `.spec/sdd-config.json` `evidence.verifyCommand` fixes the completion command. COMPLETE may omit `run`; a different `run` is rejected with `VerifyCommandMismatch`. Status and the handoff show the command.
+- Inline code in an evidence command (`node -e`, `--eval`, `-p`, `--print`, `python -c`, and the same through `npx` or `npm exec`) is rejected with `EvidenceCommandInlineEval`.
+- The RED classifier names setup and assertion patterns for Python, Go, Rust, JVM, and .NET, proven by a fixture corpus.
+- The `sdd-correct` Skill fixes a repeated agent failure at the strongest tier (structure, lint or CI, test, then rule text), logs it in `.spec/corrections.md`, and needs explicit approval for any rule text. The log is never loaded into context.
+- A Skill blind-test kit in `evals/skills/` (not packaged) for structural Skill changes.
+- `sdd-design` offers an optional `## Interface Spike` section for throwaway code under the spec folder.
+- CI runs build, strict typecheck, the lint ratchet, and tests on Linux and macOS. `npm run lint:baseline` lowers the warning baseline.
+
+### Changed
+- TypeScript runs in `strict` mode with `noImplicitReturns` and `noEmitOnError`.
+- `npm run lint` is a lint ratchet: any ESLint error, or any warning count above `scripts/lint-baseline.json` per file and rule, fails.
+- The JEV `red` check no longer requires `evidence` when the engine recorded RED. An in-progress task with neither now returns `InvalidParams` instead of a silent skip.
+- `sdd-implement` requires one git worktree per parallel slice and does not offer parallel agents in verified mode. It stops for confirmation before deploy or publish, data deletion, force-push, external messages, or credential changes, and records a blocker after 3 failed GREEN attempts. Reports add `Unverified / Could Not Run` and a decision log. `sdd-review` cites a reproducible command for each behavioral finding or labels it unconfirmed.
+- `sdd-requirements` accepts acceptance criteria on the label line or the next lines, matching the validator.
+- The always-on rules shrink from 10,759 to 3,814 bytes, keeping only what tools do not enforce.
+
+### Removed
+- The `validate-sdd-workflow` and `check-test-coverage` hooks, which described a bypass flag and a strictness variable that no tool reads. Reinstalling removes unmodified copies and reports edited ones as `obsolete-modified`.
+
+### Compatibility
+- The spec stays on schema version 5. All new `spec.json` fields are optional, and every new check skips when the project is not a git repository or a binding is unavailable.
+- The MCP contract stays at 17 tools. Schemas only relax: `complete` may omit `run` when a verify command is configured, and the JEV `red` check may omit `evidence`.
+- Rollback: set `SDD_EVIDENCE_MODE=self-reported` to return to caller evidence, or remove `evidence.verifyCommand`. Specs written with bindings stay readable by 6.0.0, which ignores the extra fields.
+
+## [6.0.0] - 2026-11-22
+
+### Added
+- Verified execution evidence. `sdd-spec-impl` accepts `run.argv` for `record-red`, `record-green`, and `complete`. The server runs the command in the project root with no shell, a timeout (default 120 s), and a 1 MiB output cap, then records the observed exit code, a SHA-256 of the output, the duration, and a redacted 8 KB excerpt on the task. A RED that exits 0, or a GREEN or completion that exits non-zero, is rejected with the observation in the error details and no write.
+- A command allowlist (`node`, `npm`, `npx`, `pnpm`, `yarn`, `bun`, `jest`, `vitest`, `tsc`, `pytest`, `python`, `python3`, `go`, `cargo`, `make`, `mvn`, `gradle`, `dotnet`, or `.spec/sdd-config.json` `evidence.allowedCommands`), a scrubbed child environment (no `SDD_JEV_API_KEY` and no `KEY`, `TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`, `CREDENTIAL(S)`, or `PAT` names, including joined forms such as `OPENAI_APIKEY`, unless listed in `evidence.passEnv`), and the settings `SDD_EVIDENCE_MODE`, `SDD_EVIDENCE_TIMEOUT_MS`, and `evidence.{mode,timeoutMs}`.
+- `sdd-status` reports `evidenceMode` and, per task, whether each recorded entry came from the `engine` or the `caller`, plus the RED classification. The handoff marks completed tasks `(verified)` or `(self-reported)` once any evidence exists.
+- New error codes `SelfReportedEvidenceRejected`, `EvidenceCommandNotAllowed`, `EvidenceRunTimedOut`, and `EvidenceRunnerUnavailable`.
+
+### Changed
+- Breaking default: evidence mode is `verified`. In this mode an evidence object without `run` is rejected with `SelfReportedEvidenceRejected`. Set `SDD_EVIDENCE_MODE=self-reported` (or `.spec/sdd-config.json` `{"evidence":{"mode":"self-reported"}}`) to keep the 5.5.0 behavior, where caller evidence is saved with `source: "caller"`. Existing `spec.json` files stay readable: the evidence entry is additive and an entry without `source` reads as `caller`; the schema version stays 5.
+- `sdd-implement` now passes the test command as `run.argv` for RED, GREEN, and COMPLETE, reads the returned excerpt and classification, and runs the JEV `red` check after RED is recorded. A RED classified `setup` or `ambiguous` may be recorded again after the test is fixed; an `assertion` RED is final.
+- The JEV `red` check judges the engine's persisted excerpt when one exists and binds its sidecar to the output hash; the caller summary is ignored in that case.
+- The evidence command runs under a per-feature evidence-run lock instead of the feature lock, so `sdd-status`, JEV checks, and handoff reads no longer fail with `LockTimeout` while tests run. Task actions on one feature still run one command at a time.
+- A run settles within 1 s after the program exits, even when a descendant that left the process group keeps stdout open. On timeout, group members that ignored SIGTERM are killed.
+- On Windows, `npm`, `npx`, `yarn`, and `pnpm` resolve through `PATH` and `PATHEXT`; `.cmd` and `.bat` files run through `cmd.exe /d /s /c` under their original name with escaped arguments, because Node cannot spawn them without a shell. A relative program resolves against the project root. An `argv` element containing a carriage return or line feed is rejected with `InvalidParams` on every platform.
+- The Codex registration sets `tool_timeout_sec = 660`, so Codex waits for the longest evidence command instead of abandoning it after its 60 s default.
+- The MCP contract stays at 17 tools. `sdd-spec-impl` gains the optional `run` input; the 5.5.0 request shape remains valid.
+
+## [5.5.0] - 2026-10-20
+
+### Added
+- Add opt-in, advisory JEV checks that call the TypeSafe Jev decision API. They judge requirements testability, design-to-requirement fidelity, planned test cases, RED validity, security finding triage, and coding-principle adherence. JEV is off by default. It needs `SDD_JEV_ENABLED` (or `.spec/sdd-config.json`) and `SDD_JEV_API_KEY`. Code excerpts need the separate `SDD_JEV_ALLOW_CODE`.
+- Add the `sdd-jev-check` MCP tool, the 17th tool. It never changes `spec.json`, approval, validation, or the next action. Results are saved as sidecar files bound to the artifact revision and SHA-256.
+- Add a local RED classifier. It flags setup failures such as `Cannot find module` and `TS2304` without any request.
+- Redact secrets from every JEV request, bound excerpts to 15 lines around a finding and 8 KB per request, and never send `.env*` files, keys, lockfiles, or generated output.
+- Add an optional `baseRef` input to the `security` and `principles` checks of `sdd-jev-check`. A PR or branch review can now judge already-committed changes: the change set is everything that differs between the merge base of `baseRef` and `HEAD`, and the working tree. `baseRef` is validated before any Git command runs and resolved with read-only Git (`--end-of-options`, Git 2.30 or later). A bad ref gives a `skipped` result with the reason `invalid-base-ref`. Without `baseRef`, behavior is unchanged.
+- Committed-range results are saved as `jev-review-<kind>-range-<hash>.json`, bound to the merge-base commit, the `HEAD` commit, and the diff hash. `sdd-commit` still matches staged diffs only.
+
+### Changed
+- The tool contract grows from 16 to 17 tools. The 16 existing tools keep their inputs and outputs.
+- Seven Skills (`sdd-requirements`, `sdd-design`, `sdd-tasks`, `sdd-implement`, `sdd-review`, `sdd-security-check`, `sdd-commit`) show at most one JEV line. `sdd-commit` only reads a saved sidecar.
+- `sdd-security-check` and the `security-auditor` agent now forbid contact with the audited target or its systems. The agent still has no network access. Only the parent may make the opt-in JEV triage call.
+- The installer git-ignores code-review sidecars (`.spec/reviews/` and `jev-review-*`).
+- `.claude-plugin/plugin.json` now lists `sdd-review-test-cases` and `sdd-jev-check`.
+- JEV score answers are zero-based only: an integer from 0 to the index of the last level. Any other value is `invalid-response`. Sidecars no longer record a score base. The question-set version is now 3, so JEV ignores sidecars saved by earlier versions.
+- `sdd-review` and `sdd-security-check` pass the PR or branch base as `baseRef` when they run the JEV code checks.
+
+### Fixed
+- `sdd-status`, `sdd-context-load`, and other reads of a missing feature no longer create an empty `.spec/specs/<feature>/` folder. They report `Feature metadata not found` as before.
+- `sdd-init` now accepts an empty feature folder left behind by earlier versions. It still rejects a folder that contains files with `Feature already exists`.
+
+- `sdd-jev-check` no longer reports `unavailable (invalid-response)` against the real TypeSafe Jev API (model `jev-1.13.0`). The response validator now accepts the real answer shape: `type`, `confidence`, `legend`, `probabilities`, and unknown extra fields. A `type` that differs from the question type, a `legend` with a different number of levels, a `choice` outside the question labels, and a `noul` outside 0 to 1 are still `invalid-response`.
+- A score level is now the highest-probability entry of `probabilities` (ties go to the lowest index) when that object is valid, and `round(score)` otherwise. The level must stay within 0 to the last level index. The raw fractional score is kept, and sidecars accept it. The question-set version stays 3 and the sidecar schema stays 1, because the questions and the stored fields do not change.
+
+### Documentation
+- Add the Optional JEV advisory section to `docs/WORKFLOW.md`. Update the tool count in the README and `ARCHITECTURE.md`.
+
+## [5.4.0] - 2026-10-04
+
+### Added
+- Add the `output-clarity-ladder` skill. It applies to explanation, summary, and teaching replies. It writes about 80% of the way to ASD-STE100. It moves to a diagram, HTML page, or explainer video only when that format makes the same facts easier to understand.
+- Ship Japanese (`references/ja.md`) and Traditional Chinese (`references/zh-TW.md`) guidance with the skill. Other languages use the English rules.
+
+### Changed
+- `output-clarity-ladder` is the only model-invocable skill. Claude Code and OMP render it without `disable-model-invocation`. Codex renders `allow_implicit_invocation: true`. All workflow skills stay manual-only.
+- Root guidance and the `CLAUDE.md` and `AGENTS.md` templates name the skill in one sentence.
+- Validation blockers and recoverable runtime errors state the fact, then the next action. Each message has at most 2 sentences and at most 25 words per sentence. Error codes, blocker references, and numeric limits do not change.
+
+### Build
+- Add GitHub Actions CI for pull requests and pushes to `develop`.
+- Automate releases. A `develop` to `master` pull request commits the next version, chosen from Conventional Commits or a `release:*` label. The merge publishes to npm with trusted publishing and creates the tag and GitHub Release. See `docs/RELEASING.md`.
+
+### Documentation
+- Rewrite the README, `AGENTS.md`, `ARCHITECTURE.md`, `DEPLOYMENT.md`, and the guides in `docs/` to follow the skill's writing rules. Headings, commands, links, and numbers stay the same.
+
+## [5.3.0] - 2026-10-02
+
+### Changed
+- Review, security-check, and multi-slice implementation skills ask once per session whether to run inline or use project agents (only when agents are installed); planning skills never ask and Codex planning skills no longer auto-delegate.
+- Executing skills now report mode, agents started, parallelism, configured model/effort, and fallbacks; README and Model Routing document profile-to-agent availability and how to verify.
+- Installed root guidance (`CLAUDE.md`/`AGENTS.md`) and the `sdd-commit` skill now forbid `Co-Authored-By:` trailers and "Generated with Claude Code" lines in commits and pull requests.
+
+### Documentation
+- Document profile-to-agent availability and host-specific verification: Claude Code `/tasks`, per-subagent transcripts, and `SubagentStart`/`SubagentStop` hooks; Codex and OMP rely on the execution report.
+- Add the 5.2.0-to-5.3.0 upgrade path.
+
+## [5.2.0] - 2026-09-29
+
+### Changed
+- Default role routes now pin Claude Code skills/agents to `claude-opus-5-5`/high for advisory work and `claude-sonnet-5-5`/medium for implementation/TDD; Codex and OMP use GPT-6 Sol/xhigh and GPT-6 Luna/medium respectively.
+
+### Fixed
+- Route invoked OMP SDD skills through a project extension that applies their configured model and thinking level for the turn and restores the prior session route afterward; Claude Code continues to use native skill model/effort frontmatter.
+
+### Documentation
+- Document Claude Code 2.1.284 as the minimum version for both pinned 5.5 skill defaults and the 5.1.1-to-5.2.0 installer upgrade path.
+
+## [5.1.1] - 2026-09-28
+
+### Documentation
+- Document the source-checkout `npx` failure and local CLI workaround; published installs from other projects are unaffected.
+
+## [5.1.0] - 2026-09-27
+
+### Fixed
+- Report the runtime lock path when personal setup cannot acquire its install lock, rather than attributing the failure to an untouched host configuration file.
+- Recheck installer backup containment after creating its parent directory, refusing a symlinked path before copying managed content.
+
+### Added
+- One-time `setup-global` installation of personal MCP runtime registrations and rendered manual Skills for Claude Code, Codex, and OMP, with native environment/profile discovery, separate ownership stores, preserved conflicts, and serialized upgrades.
+- Executable `bootstrap.sh` wrapper and native `npx` setup entrypoint; global setup leaves Claude permission settings and repositories untouched.
+- Consistent project workspace selection through nonempty `CLAUDE_PROJECT_DIR`, with working-directory fallback for other runtime launches.
+- `install --model-roles <file>` accepts validated YAML overrides for SDD agent models and effort levels in generated Codex and OMP agents and in Claude Code skills and subagents.
+
+## [5.0.1] - 2026-09-18
+
+### Fixed
+- Accept requirement metadata values on lines following their labels, including the documented numbered list beneath `**Acceptance Criteria:**`. Valid multiline requirements no longer fail with `MissingMetadata` or `AcceptanceCriteriaMissing` ([#50](https://github.com/yi-john-huang/sdd-mcp/pull/50), thanks to @jakehsiaos).
+
+### Documentation
+- Clarified inline and multiline requirement metadata formatting and updated installation examples to 5.0.1.
+
 ## [5.0.0] - 2026-07-25
 
 ### Added
